@@ -2,12 +2,26 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use thiserror::Error;
 
-use evolver_agents::loop_engine::ApiClient;
+use evolver_agents::budget::BudgetConfig as AgentBudgetConfig;
+use evolver_agents::loop_engine::{AgentLoopEngine, ApiClient};
+use evolver_agents::tools::{
+    BashTool, FileEditTool, FileReadTool, FileWriteTool, GlobTool, GrepTool, Tool,
+};
+use evolver_agents::agents::discovery::{run_discovery, DiscoveryConfig};
+use evolver_agents::agents::research::run_research;
+use evolver_agents::agents::failure_analyst::FailureAnalystConfig;
+use evolver_agents::agents::ideation::{run_ideation, IdeationConfig, IdeationContext};
+use evolver_agents::agents::allocator::{AllocationController, AllocationConfig};
+use evolver_agents::agents::integration_tester::{run_integration_test, IntegrationTestConfig};
+use evolver_agents::agents::simulated_user::{run_simulated_user, UserPersona};
 use evolver_core::config::EvolverConfig;
 use evolver_core::db::ProjectDb;
 use evolver_core::state::{ActiveWorker, DaemonState};
 use evolver_core::types::{
-    FailureInsights, IdeaId, ImprovementAxis, KnowledgeBrief, Phase, Idea,
+    FailureInsights, IdeaId, IdeaStatus, ImprovementAxis, KnowledgeBrief, Phase, Idea,
+};
+use evolver_registry::evolution::{
+    evolve_generation, EvolutionConfig, GenerationResult as EvoGenerationResult,
 };
 use evolver_registry::registry::Registry;
 
@@ -23,6 +37,8 @@ pub enum OrchestratorError {
     Stopped,
     #[error("phase error in {phase:?}: {message}")]
     PhaseError { phase: Phase, message: String },
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 pub type OrchestratorResult = Result<(), OrchestratorError>;
@@ -105,15 +121,11 @@ pub struct GenerationTrace {
 // Orchestrator
 // ---------------------------------------------------------------------------
 
-pub struct Orchestrator<C: ApiClient> {
+pub struct Orchestrator<C: ApiClient + Clone> {
     config: EvolverConfig,
-    #[allow(dead_code)]
     client: C,
-    #[allow(dead_code)]
     db: Arc<Mutex<ProjectDb>>,
-    #[allow(dead_code)]
     registry: Arc<Mutex<Registry>>,
-    #[allow(dead_code)]
     git: Arc<GitManager>,
     state: Arc<RwLock<DaemonState>>,
     control_rx: tokio::sync::watch::Receiver<ControlSignal>,
@@ -121,7 +133,7 @@ pub struct Orchestrator<C: ApiClient> {
     generation: u32,
 }
 
-impl<C: ApiClient> Orchestrator<C> {
+impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
     pub fn new(
         config: EvolverConfig,
         client: C,
@@ -333,9 +345,7 @@ impl<C: ApiClient> Orchestrator<C> {
         let _ = self.event_tx.send(event);
     }
 
-    // -- phase stubs ---------------------------------------------------------
-    // Each phase: check control, emit event, update shared state, return
-    // reasonable defaults.  Full wiring happens in Task 20.
+    // -- phase implementations -----------------------------------------------
 
     async fn phase_discover(
         &self,
@@ -350,14 +360,29 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Discovering;
         }
 
-        // Stub: return a single placeholder axis
-        Ok(vec![ImprovementAxis {
-            name: "performance".to_string(),
-            description: "Improve runtime performance".to_string(),
-            relevance: 0.8,
-            current_state: "baseline".to_string(),
-            directions: vec!["caching".to_string(), "parallelism".to_string()],
-        }])
+        let project_path = self.git.project_path().to_path_buf();
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(FileReadTool::new(project_path.clone())),
+            Box::new(GlobTool::new(project_path.clone())),
+            Box::new(GrepTool::new(project_path)),
+        ];
+
+        let config = DiscoveryConfig::default();
+
+        match run_discovery(self.client.clone(), tools, &config).await {
+            Ok(output) => Ok(output.axes),
+            Err(e) => {
+                self.emit(DaemonEvent::Error(format!("Discovery failed: {}", e)));
+                // Return a minimal fallback axis so the pipeline continues
+                Ok(vec![ImprovementAxis {
+                    name: "general".to_string(),
+                    description: "General improvements".to_string(),
+                    relevance: 0.5,
+                    current_state: "unknown".to_string(),
+                    directions: vec!["quality".to_string()],
+                }])
+            }
+        }
     }
 
     async fn phase_research(
@@ -373,8 +398,39 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Researching;
         }
 
-        // Stub: no research brief yet
-        Ok(None)
+        // Skip research on non-research generations based on frequency config
+        if self.generation % self.config.phases.research_frequency != 0
+            && self.generation > 1
+        {
+            return Ok(None);
+        }
+
+        let project_path = self.git.project_path().to_path_buf();
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(FileReadTool::new(project_path.clone())),
+            Box::new(GlobTool::new(project_path.clone())),
+            Box::new(GrepTool::new(project_path)),
+        ];
+
+        let budget = AgentBudgetConfig::default();
+        let existing_findings = vec![];
+
+        // Use a placeholder axis for general exploration
+        let axes = vec![ImprovementAxis {
+            name: "general".to_string(),
+            description: "Explore potential improvements".to_string(),
+            relevance: 0.7,
+            current_state: "unknown".to_string(),
+            directions: vec![],
+        }];
+
+        match run_research(self.client.clone(), tools, budget, &axes, &existing_findings).await {
+            Ok(output) => Ok(Some(output.brief)),
+            Err(e) => {
+                self.emit(DaemonEvent::Error(format!("Research failed: {}", e)));
+                Ok(None) // Non-fatal: continue without research
+            }
+        }
     }
 
     async fn phase_mine_failures(
@@ -390,15 +446,77 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::MiningFailures;
         }
 
-        // Stub: no failure insights yet
-        Ok(None)
+        // Extract failure records under lock, then drop lock before async work.
+        // This avoids holding &ProjectDb (which is !Sync due to rusqlite) across await.
+        let failures = {
+            let db_guard = self.db.lock().unwrap();
+            db_guard.list_failure_records()
+                .map_err(|e| OrchestratorError::Internal(format!("DB error: {e}")))?
+        };
+
+        let config = FailureAnalystConfig::default();
+
+        if failures.len() < config.min_failures_threshold {
+            return Ok(None); // Not enough data for analysis
+        }
+
+        let project_path = self.git.project_path().to_path_buf();
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(FileReadTool::new(project_path.clone())),
+            Box::new(GlobTool::new(project_path)),
+        ];
+
+        // Build the prompt from failure data (same as run_failure_analyst does internally)
+        let failure_data: Vec<serde_json::Value> = failures
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "idea_id": f.idea_id,
+                    "reason": f.reason,
+                    "details": f.details,
+                    "created_at": f.created_at,
+                })
+            })
+            .collect();
+
+        let user_message = format!(
+            "Analyze these {} failure records and identify patterns:\n\n{}",
+            failures.len(),
+            serde_json::to_string_pretty(&failure_data).unwrap_or_default()
+        );
+
+        let engine = AgentLoopEngine::new(self.client.clone(), tools, config.budget);
+        match engine.run(&user_message, None).await {
+            Ok(loop_result) => {
+                let text = loop_result.final_text.trim();
+                let json_str = if text.starts_with("```") {
+                    text.trim_start_matches("```json")
+                        .trim_start_matches("```")
+                        .trim_end_matches("```")
+                        .trim()
+                } else {
+                    text
+                };
+                match serde_json::from_str::<FailureInsights>(json_str) {
+                    Ok(insights) => Ok(Some(insights)),
+                    Err(e) => {
+                        self.emit(DaemonEvent::Error(format!("Failed to parse failure insights: {}", e)));
+                        Ok(None)
+                    }
+                }
+            }
+            Err(e) => {
+                self.emit(DaemonEvent::Error(format!("Failure analysis failed: {}", e)));
+                Ok(None) // Non-fatal
+            }
+        }
     }
 
     async fn phase_ideate(
         &self,
-        _axes: &[ImprovementAxis],
-        _brief: &Option<KnowledgeBrief>,
-        _insights: &Option<FailureInsights>,
+        axes: &[ImprovementAxis],
+        brief: &Option<KnowledgeBrief>,
+        insights: &Option<FailureInsights>,
     ) -> Result<Vec<Idea>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -410,8 +528,56 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Ideating;
         }
 
-        // Stub: return empty ideas list
-        Ok(vec![])
+        // Get active agents from registry
+        let agents = {
+            let reg_guard = self.registry.lock().unwrap();
+            let by_role = reg_guard.list_all_agents().unwrap_or_default();
+            by_role
+        };
+
+        // Build context from previous phases
+        let previous_ideas: Vec<String> = {
+            let db_guard = self.db.lock().unwrap();
+            db_guard
+                .list_ideas_by_generation(self.generation.saturating_sub(1))
+                .unwrap_or_default()
+                .iter()
+                .map(|i| i.title.clone())
+                .collect()
+        };
+
+        let context = IdeationContext {
+            project_summary: format!(
+                "Project at {}",
+                self.git.project_path().display()
+            ),
+            axes: axes.to_vec(),
+            research_brief: brief.clone(),
+            failure_insights: insights.clone(),
+            previous_idea_titles: previous_ideas,
+        };
+
+        let budget = AgentBudgetConfig::default();
+        let config = IdeationConfig::default();
+
+        match run_ideation(self.client.clone(), budget, agents, context, config).await {
+            Ok(output) => {
+                // Store ideas in DB and emit events
+                let db_guard = self.db.lock().unwrap();
+                for idea in &output.ideas {
+                    let _ = db_guard.insert_idea(idea);
+                    self.emit(DaemonEvent::IdeaGenerated {
+                        idea_id: idea.id.clone(),
+                        title: idea.title.clone(),
+                    });
+                }
+                Ok(output.ideas)
+            }
+            Err(e) => {
+                self.emit(DaemonEvent::Error(format!("Ideation failed: {}", e)));
+                Ok(vec![]) // Empty ideas = skip execution phases
+            }
+        }
     }
 
     async fn phase_allocate(
@@ -428,13 +594,30 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Allocating;
         }
 
-        // Stub: pass through all ideas
-        Ok(ideas)
+        if ideas.is_empty() {
+            return Ok(ideas);
+        }
+
+        let (explore, exploit) = self.config.budget.explore_exploit_ratio;
+        let ratio = explore as f32 / (explore + exploit) as f32;
+
+        let config = AllocationConfig {
+            explore_ratio: ratio,
+            max_ideas: self.config.general.concurrency as usize,
+            adaptive: self.config.budget.adaptive_ratio,
+            ..AllocationConfig::default()
+        };
+
+        let controller = AllocationController::new(config);
+        let result = controller.allocate(ideas, &[], &[], &[]);
+
+        // Extract the ideas from AllocatedIdea wrappers
+        Ok(result.selected.into_iter().map(|ai| ai.idea).collect())
     }
 
     async fn phase_execute(
         &self,
-        _ideas: &[Idea],
+        ideas: &[Idea],
     ) -> Result<Vec<WorkerResult>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -446,13 +629,63 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Executing;
         }
 
-        // Stub: return empty results
-        Ok(vec![])
+        if ideas.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut results = Vec::new();
+        let concurrency = self.config.general.concurrency as usize;
+
+        // Process ideas in batches of `concurrency`
+        for chunk in ideas.chunks(concurrency) {
+            if self.should_stop() {
+                return Err(OrchestratorError::Stopped);
+            }
+
+            let mut handles = Vec::new();
+
+            for idea in chunk {
+                let idea = idea.clone();
+                let idea_id = idea.id.clone();
+                let client = self.client.clone();
+                let git = self.git.clone();
+                let event_tx = self.event_tx.clone();
+                let model = self.config.general.model.clone();
+
+                let handle = tokio::spawn(async move {
+                    execute_single_idea(client, git, &idea, &model, event_tx).await
+                });
+                handles.push((idea_id, handle));
+            }
+
+            // Collect results
+            for (idea_id, handle) in handles {
+                match handle.await {
+                    Ok(Ok(result)) => results.push(result),
+                    Ok(Err(e)) => {
+                        self.emit(DaemonEvent::WorkerCompleted {
+                            idea_id: idea_id.clone(),
+                            success: false,
+                        });
+                        self.emit(DaemonEvent::Error(format!(
+                            "Worker failed for {}: {}", idea_id, e
+                        )));
+                    }
+                    Err(e) => {
+                        self.emit(DaemonEvent::Error(format!(
+                            "Worker panicked for {}: {}", idea_id, e
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     async fn phase_validate(
         &self,
-        _results: &[WorkerResult],
+        results: &[WorkerResult],
     ) -> Result<Vec<ValidationResult>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -464,13 +697,82 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Validating;
         }
 
-        // Stub: return empty results
-        Ok(vec![])
+        let successful_results: Vec<_> = results.iter().filter(|r| r.success).collect();
+        if successful_results.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut validations = Vec::new();
+
+        for result in &successful_results {
+            if self.should_stop() {
+                return Err(OrchestratorError::Stopped);
+            }
+
+            // Create worktree for testing
+            let worktree_name = format!(
+                "validate-{}",
+                &result.idea_id.to_string()[..8.min(result.idea_id.to_string().len())]
+            );
+            let worktree_path = match self.git.create_worktree(&worktree_name) {
+                Ok(p) => p,
+                Err(e) => {
+                    validations.push(ValidationResult {
+                        idea_id: result.idea_id.clone(),
+                        passed: false,
+                        details: format!("Failed to create worktree: {}", e),
+                        cost: 0.0,
+                    });
+                    continue;
+                }
+            };
+
+            let tools: Vec<Box<dyn Tool>> = vec![
+                Box::new(BashTool::new(worktree_path.clone())),
+                Box::new(FileReadTool::new(worktree_path.clone())),
+                Box::new(GlobTool::new(worktree_path.clone())),
+            ];
+
+            let budget = AgentBudgetConfig {
+                max_turns: 10,
+                max_cost_usd: 1.0,
+                ..AgentBudgetConfig::default()
+            };
+
+            let config = IntegrationTestConfig::default();
+
+            let validation = match run_integration_test(
+                self.client.clone(),
+                tools,
+                budget,
+                &worktree_path,
+                config,
+                None,
+            ).await {
+                Ok(test_result) => ValidationResult {
+                    idea_id: result.idea_id.clone(),
+                    passed: test_result.passed,
+                    details: test_result.summary,
+                    cost: 0.0,
+                },
+                Err(e) => ValidationResult {
+                    idea_id: result.idea_id.clone(),
+                    passed: false,
+                    details: format!("Test runner error: {}", e),
+                    cost: 0.0,
+                },
+            };
+
+            let _ = self.git.remove_worktree(&worktree_name);
+            validations.push(validation);
+        }
+
+        Ok(validations)
     }
 
     async fn phase_evaluate(
         &self,
-        _results: &[ValidationResult],
+        results: &[ValidationResult],
     ) -> Result<Vec<EvaluationResult>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -482,13 +784,79 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Evaluating;
         }
 
-        // Stub: return empty results
-        Ok(vec![])
+        let passed_results: Vec<_> = results.iter().filter(|r| r.passed).collect();
+        if passed_results.is_empty() {
+            // Return failed evaluations for ideas that didn't pass validation
+            return Ok(results.iter().map(|r| EvaluationResult {
+                idea_id: r.idea_id.clone(),
+                score: 0.0,
+                passed: false,
+                feedback: r.details.clone(),
+                cost: r.cost,
+            }).collect());
+        }
+
+        let persona = UserPersona {
+            name: "Project Maintainer".to_string(),
+            description: "A senior developer who maintains this project".to_string(),
+            mission: "Keep the codebase clean, performant, and well-tested".to_string(),
+            workflow_tasks: vec![
+                "Review code changes for quality".to_string(),
+                "Ensure changes align with project goals".to_string(),
+            ],
+        };
+
+        let budget = AgentBudgetConfig {
+            max_turns: 10,
+            max_cost_usd: 1.0,
+            ..AgentBudgetConfig::default()
+        };
+
+        let mut evaluations = Vec::new();
+
+        for result in results {
+            let evaluation = if result.passed {
+                match run_simulated_user(
+                    self.client.clone(),
+                    &persona,
+                    self.git.project_path(),
+                    &result.details,
+                    budget.clone(),
+                ).await {
+                    Ok(output) => EvaluationResult {
+                        idea_id: result.idea_id.clone(),
+                        score: output.scores.aggregate_score as f64,
+                        passed: output.scores.aggregate_score >= 0.5,
+                        feedback: output.scores.feedback,
+                        cost: result.cost,
+                    },
+                    Err(e) => EvaluationResult {
+                        idea_id: result.idea_id.clone(),
+                        score: 0.0,
+                        passed: false,
+                        feedback: format!("Evaluation error: {}", e),
+                        cost: result.cost,
+                    },
+                }
+            } else {
+                EvaluationResult {
+                    idea_id: result.idea_id.clone(),
+                    score: 0.0,
+                    passed: false,
+                    feedback: result.details.clone(),
+                    cost: result.cost,
+                }
+            };
+
+            evaluations.push(evaluation);
+        }
+
+        Ok(evaluations)
     }
 
     async fn phase_review(
         &self,
-        _results: &[EvaluationResult],
+        results: &[EvaluationResult],
     ) -> Result<(), OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -500,13 +868,41 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::Reviewing;
         }
 
-        // Stub: nothing to record yet
+        {
+            let db_guard = self.db.lock().unwrap();
+            for result in results {
+                if result.passed {
+                    let _ = db_guard.update_idea_status(&result.idea_id, IdeaStatus::Merged);
+                } else {
+                    let _ = db_guard.update_idea_status(&result.idea_id, IdeaStatus::Failed);
+                    let _ = db_guard.insert_failure_record(
+                        &result.idea_id,
+                        "evaluation_failed",
+                        &result.feedback,
+                    );
+                }
+            }
+        }
+
+        // Update daemon state counters
+        {
+            let mut st = self.state.write().await;
+            for result in results {
+                if result.passed {
+                    st.total_ideas_merged += 1;
+                } else {
+                    st.total_ideas_failed += 1;
+                }
+                st.total_cost_usd += result.cost;
+            }
+        }
+
         Ok(())
     }
 
     async fn phase_evolve(
         &self,
-        _results: &[EvaluationResult],
+        results: &[EvaluationResult],
     ) -> Result<(), OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -518,7 +914,71 @@ impl<C: ApiClient> Orchestrator<C> {
             st.phase = Phase::EvolvingAgents;
         }
 
-        // Stub: nothing to evolve yet
+        // Get all agents from registry
+        let agents = {
+            let reg_guard = self.registry.lock().unwrap();
+            reg_guard.list_all_agents().unwrap_or_default()
+        };
+
+        if agents.is_empty() {
+            return Ok(());
+        }
+
+        // Build generation results per agent from DB ideas
+        let ideas = {
+            let db_guard = self.db.lock().unwrap();
+            db_guard.list_ideas_by_generation(self.generation).unwrap_or_default()
+        };
+
+        let mut agent_results: std::collections::HashMap<
+            evolver_core::types::AgentId,
+            EvoGenerationResult,
+        > = std::collections::HashMap::new();
+
+        for idea in &ideas {
+            let entry = agent_results
+                .entry(idea.source_agent_id)
+                .or_insert_with(|| EvoGenerationResult {
+                    agent_id: idea.source_agent_id,
+                    ideas_proposed: 0,
+                    ideas_merged: 0,
+                    avg_quality: 0.0,
+                    total_cost: 0.0,
+                });
+            entry.ideas_proposed += 1;
+
+            // Check if this idea passed evaluation
+            if let Some(eval) = results.iter().find(|r| r.idea_id == idea.id) {
+                if eval.passed {
+                    entry.ideas_merged += 1;
+                }
+                entry.avg_quality += eval.score as f32;
+                entry.total_cost += eval.cost;
+            }
+        }
+
+        // Normalize avg_quality
+        for result in agent_results.values_mut() {
+            if result.ideas_proposed > 0 {
+                result.avg_quality /= result.ideas_proposed as f32;
+            }
+        }
+
+        let gen_results: Vec<_> = agent_results.into_values().collect();
+        let evo_config = EvolutionConfig::default();
+        let outcome = evolve_generation(&agents, &gen_results, &evo_config);
+
+        // Apply evolution: retire and register in registry
+        let reg_guard = self.registry.lock().unwrap();
+
+        for agent_id in &outcome.retired {
+            let _ = reg_guard.retire_agent(agent_id);
+        }
+
+        for mutation in &outcome.mutations {
+            let _ = reg_guard.register_agent(&mutation.child);
+        }
+
         Ok(())
     }
 
@@ -526,6 +986,96 @@ impl<C: ApiClient> Orchestrator<C> {
     pub fn generation(&self) -> u32 {
         self.generation
     }
+}
+
+// ---------------------------------------------------------------------------
+// Free function: execute a single idea in a worktree
+// ---------------------------------------------------------------------------
+
+async fn execute_single_idea<C: ApiClient + Clone>(
+    client: C,
+    git: Arc<GitManager>,
+    idea: &Idea,
+    model: &str,
+    event_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
+) -> Result<WorkerResult, anyhow::Error> {
+    let id_str = idea.id.to_string();
+    let worktree_name = format!("idea-{}", &id_str[..8.min(id_str.len())]);
+
+    // Create worktree
+    let worktree_path = git.create_worktree(&worktree_name)?;
+
+    // Emit worker started
+    let _ = event_tx.send(DaemonEvent::WorkerStarted(ActiveWorker {
+        idea_id: idea.id.to_string(),
+        title: idea.title.clone(),
+        progress: 0.0,
+        pool: format!("{:?}", idea.pool),
+        started_at: chrono::Utc::now(),
+    }));
+
+    // Build sandboxed tools
+    let tools: Vec<Box<dyn Tool>> = vec![
+        Box::new(FileReadTool::new(worktree_path.clone())),
+        Box::new(FileWriteTool::new(worktree_path.clone())),
+        Box::new(FileEditTool::new(worktree_path.clone())),
+        Box::new(GlobTool::new(worktree_path.clone())),
+        Box::new(GrepTool::new(worktree_path.clone())),
+        Box::new(BashTool::new(worktree_path)),
+    ];
+
+    let budget = AgentBudgetConfig {
+        max_turns: 20,
+        max_input_tokens: 500_000,
+        max_output_tokens: 100_000,
+        max_cost_usd: 2.0,
+    };
+
+    let system_prompt = format!(
+        "You are a skilled software engineer implementing a specific improvement. \
+         Your task: {}\n\nDescription: {}\n\nRationale: {}\n\n\
+         Files likely affected: {}\n\n\
+         Instructions:\n\
+         1. Read and understand the relevant code first\n\
+         2. Make the changes described above\n\
+         3. Keep changes minimal and focused\n\
+         4. Ensure the code compiles and existing tests pass\n\
+         5. Do NOT add unnecessary comments or documentation",
+        idea.title,
+        idea.description,
+        idea.rationale,
+        idea.files_likely_affected.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+
+    let engine = AgentLoopEngine::new(client, tools, budget)
+        .with_model(model);
+    let user_msg = format!("Implement this improvement: {}", idea.title);
+
+    let loop_result = engine.run(&user_msg, Some(&system_prompt)).await?;
+
+    // Get diff from worktree
+    let diff = git.diff_worktree(&worktree_name).unwrap_or_default();
+
+    // Clean up worktree
+    let _ = git.remove_worktree(&worktree_name);
+
+    let success = !diff.is_empty() && !loop_result.terminated_early;
+    let cost = loop_result.token_usage.cost_usd;
+
+    let _ = event_tx.send(DaemonEvent::WorkerCompleted {
+        idea_id: idea.id.clone(),
+        success,
+    });
+
+    Ok(WorkerResult {
+        idea_id: idea.id.clone(),
+        success,
+        diff,
+        cost,
+    })
 }
 
 // ===========================================================================
@@ -656,7 +1206,8 @@ mod tests {
         let trace = orch.run_one_generation().await.unwrap();
 
         assert_eq!(trace.phases.len(), 10);
-        // Stubs produce 0 ideas
+        // With real agents but mock API client returning "{}", ideation
+        // produces 0 ideas (parse failure is non-fatal)
         assert_eq!(trace.ideas_proposed, 0);
         assert_eq!(trace.ideas_selected, 0);
         assert_eq!(trace.successes, 0);
