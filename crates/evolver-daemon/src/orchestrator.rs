@@ -83,6 +83,7 @@ pub struct WorkerResult {
     pub idea_id: IdeaId,
     pub success: bool,
     pub diff: String,
+    pub branch_name: String,
     pub cost: f64,
 }
 
@@ -1000,10 +1001,11 @@ async fn execute_single_idea<C: ApiClient + Clone>(
     event_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
 ) -> Result<WorkerResult, anyhow::Error> {
     let id_str = idea.id.to_string();
-    let worktree_name = format!("idea-{}", &id_str[..8.min(id_str.len())]);
+    let short_id = &id_str[..8.min(id_str.len())];
+    let branch_name = format!("evolver/idea-{short_id}");
 
-    // Create worktree
-    let worktree_path = git.create_worktree(&worktree_name)?;
+    // Create worktree on a new branch
+    let worktree_path = git.create_worktree_branch(&branch_name)?;
 
     // Emit worker started
     let _ = event_tx.send(DaemonEvent::WorkerStarted(ActiveWorker {
@@ -1056,11 +1058,17 @@ async fn execute_single_idea<C: ApiClient + Clone>(
 
     let loop_result = engine.run(&user_msg, Some(&system_prompt)).await?;
 
-    // Get diff from worktree
-    let diff = git.diff_worktree(&worktree_name).unwrap_or_default();
+    // Commit all changes in the worktree to the branch
+    let _ = git.commit_worktree(
+        &branch_name,
+        &format!("evolver: implement {}", idea.title),
+    );
 
-    // Clean up worktree
-    let _ = git.remove_worktree(&worktree_name);
+    // Get diff of the branch against main
+    let diff = git.diff_worktree(&format!("idea-{short_id}")).unwrap_or_default();
+
+    // Remove worktree but keep the branch for validation/merge
+    let _ = git.remove_worktree_keep_branch(&branch_name);
 
     let success = !diff.is_empty() && !loop_result.terminated_early;
     let cost = loop_result.token_usage.cost_usd;
@@ -1074,6 +1082,7 @@ async fn execute_single_idea<C: ApiClient + Clone>(
         idea_id: idea.id.clone(),
         success,
         diff,
+        branch_name,
         cost,
     })
 }
