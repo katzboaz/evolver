@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
-    extract::{Path, State, WebSocketUpgrade, ws::{Message, WebSocket}},
+    extract::{Path, Query, State, WebSocketUpgrade, ws::{Message, WebSocket}},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -73,6 +73,8 @@ pub fn router(state: AppState) -> Router {
         .route("/ideas", get(handle_list_ideas))
         .route("/registry/agents", get(handle_list_agents))
         .route("/registry/agents/{id}", get(handle_get_agent))
+        // History
+        .route("/history", get(handle_history))
         // WebSocket
         .route("/ws", get(handle_ws_upgrade))
         .layer(CorsLayer::permissive())
@@ -121,6 +123,33 @@ async fn handle_get_agent(
         Some(a) => Ok(Json(a).into_response()),
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+async fn handle_history(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let format = params
+        .get("format")
+        .map(|s| s.as_str())
+        .unwrap_or("md");
+
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let report = crate::history::generate_basic_stats(&db, format);
+
+    let content_type = match format {
+        "html" => "text/html",
+        _ => "text/markdown",
+    };
+
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, content_type)],
+        report,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -408,5 +437,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_get_history_default_format() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/history")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("# Evolution History"));
+        assert!(text.contains("Total ideas"));
+    }
+
+    #[tokio::test]
+    async fn test_get_history_html_format() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/history?format=html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("<h1>Evolution History</h1>"));
     }
 }
