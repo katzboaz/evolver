@@ -307,7 +307,7 @@ async fn test_server_status_endpoint() {
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status["phase"], "Idle");
     assert_eq!(status["generation"], 0);
-    assert_eq!(status["active_workers"], 0);
+    assert_eq!(status["active_workers"], serde_json::json!([]));
     assert_eq!(status["is_running"], false);
 }
 

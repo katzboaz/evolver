@@ -9,7 +9,7 @@ use axum::{
     Json,
 };
 use futures::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, watch};
 use tower_http::cors::CorsLayer;
 
@@ -71,6 +71,28 @@ struct CommandResponse {
     message: String,
 }
 
+#[derive(Deserialize)]
+struct PriorityRequest {
+    priority: i32,
+}
+
+#[derive(Deserialize)]
+struct AddIdeaRequest {
+    title: String,
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct SetSteeringRequest {
+    axis: String,
+    weight: u32,
+}
+
+#[derive(Deserialize)]
+struct SetMergeModeRequest {
+    mode: String,
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -84,7 +106,14 @@ pub fn router(state: AppState) -> Router {
         .route("/resume", post(handle_resume))
         // Queries
         .route("/status", get(handle_status))
-        .route("/ideas", get(handle_list_ideas))
+        .route("/ideas", get(handle_list_ideas).post(handle_add_idea))
+        .route("/ideas/{id}/priority", post(handle_set_priority))
+        .route("/ideas/{id}/retry", post(handle_retry_idea))
+        // Steering and merge control
+        .route("/steering", get(handle_get_steering).put(handle_set_steering))
+        .route("/merge-mode", get(handle_get_merge_mode).put(handle_set_merge_mode))
+        .route("/merge-queue/{id}/approve", post(handle_approve_merge))
+        .route("/merge-queue/{id}/reject", post(handle_reject_merge))
         .route("/registry/agents", get(handle_list_agents))
         .route("/registry/agents/{id}", get(handle_get_agent))
         .route("/registry/search", get(handle_search_agents))
@@ -252,6 +281,152 @@ async fn handle_resume(State(state): State<AppState>) -> Json<CommandResponse> {
         ok: true,
         message: "Resume signal sent".to_string(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Idea curation handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_set_priority(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PriorityRequest>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    let idea_id: evolver_core::types::IdeaId =
+        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.update_idea_priority(&idea_id, body.priority)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: format!("Priority set to {}", body.priority),
+    }))
+}
+
+async fn handle_add_idea(
+    State(state): State<AppState>,
+    Json(body): Json<AddIdeaRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    use evolver_core::types::*;
+    let idea = Idea {
+        id: IdeaId::new(),
+        title: body.title,
+        description: body.description,
+        idea_type: IdeaType::Feature,
+        complexity: Complexity::Medium,
+        rationale: "User-submitted idea".to_string(),
+        files_likely_affected: vec![],
+        status: IdeaStatus::Queued,
+        pool: Pool::Exploit,
+        source_agent_id: AgentId::new(),
+        generation: 0,
+        scores: None,
+        created_at: chrono::Utc::now(),
+        user_priority: 1,
+        source: "user".to_string(),
+    };
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.insert_idea(&idea).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::to_value(&idea).unwrap()))
+}
+
+async fn handle_retry_idea(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    let idea_id: evolver_core::types::IdeaId =
+        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::Queued)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: "Idea re-queued for retry".to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Steering and merge control handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_get_steering(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let axes = db.get_steering_axes().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(axes))
+}
+
+async fn handle_set_steering(
+    State(state): State<AppState>,
+    Json(body): Json<SetSteeringRequest>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    if body.weight > 10 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.set_steering_weight(&body.axis, body.weight)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: format!("Set {} to {}", body.axis, body.weight),
+    }))
+}
+
+async fn handle_get_merge_mode(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mode = db.get_merge_mode().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "mode": mode })))
+}
+
+async fn handle_set_merge_mode(
+    State(state): State<AppState>,
+    Json(body): Json<SetMergeModeRequest>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    let mode = match body.mode.as_str() {
+        "manual" => evolver_core::types::MergeMode::Manual,
+        _ => evolver_core::types::MergeMode::Auto,
+    };
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.set_merge_mode(mode).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: format!("Merge mode set to {}", body.mode),
+    }))
+}
+
+async fn handle_approve_merge(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    let idea_id: evolver_core::types::IdeaId =
+        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::Merged)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: "Merge approved".to_string(),
+    }))
+}
+
+async fn handle_reject_merge(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandResponse>, StatusCode> {
+    let idea_id: evolver_core::types::IdeaId =
+        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::Failed)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.insert_failure_record(&idea_id, "user_rejected", "Rejected by user in merge review")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CommandResponse {
+        ok: true,
+        message: "Merge rejected".to_string(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -767,5 +942,457 @@ mod tests {
         // Ordered by generation DESC: child (gen 1) first, parent (gen 0) second
         assert_eq!(arr[0]["name"], "child-agent");
         assert_eq!(arr[1]["name"], "parent-agent");
+    }
+
+    // --- Idea curation tests ---
+
+    fn make_test_idea() -> evolver_core::types::Idea {
+        evolver_core::types::Idea {
+            id: evolver_core::types::IdeaId::new(),
+            title: "Test idea".to_string(),
+            description: "A test".to_string(),
+            idea_type: evolver_core::types::IdeaType::Feature,
+            complexity: evolver_core::types::Complexity::Small,
+            rationale: "Testing".to_string(),
+            files_likely_affected: vec!["src/main.rs".into()],
+            status: evolver_core::types::IdeaStatus::Queued,
+            pool: evolver_core::types::Pool::Exploit,
+            source_agent_id: evolver_core::types::AgentId::new(),
+            generation: 1,
+            scores: None,
+            created_at: chrono::Utc::now(),
+            user_priority: 0,
+            source: "agent".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_post_set_priority() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let idea = make_test_idea();
+            db.insert_idea(&idea).unwrap();
+            idea.id.as_str()
+        };
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/ideas/{idea_id}/priority"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"priority": 2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cmd["ok"], true);
+        assert!(cmd["message"].as_str().unwrap().contains("2"));
+
+        // Verify the priority was persisted
+        let db = app_state.db.lock().unwrap();
+        let idea_id_parsed: evolver_core::types::IdeaId =
+            serde_json::from_str(&format!("\"{idea_id}\"")).unwrap();
+        let fetched = db.get_idea(&idea_id_parsed).unwrap().unwrap();
+        assert_eq!(fetched.user_priority, 2);
+    }
+
+    #[tokio::test]
+    async fn test_post_set_priority_bad_id() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::post("/ideas/not-a-uuid/priority")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"priority": 1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_post_add_idea() {
+        let app_state = test_app_state();
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::post("/ideas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"My idea","description":"Do something"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let idea: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(idea["title"], "My idea");
+        assert_eq!(idea["description"], "Do something");
+        assert_eq!(idea["source"], "user");
+        assert_eq!(idea["user_priority"], 1);
+        assert_eq!(idea["status"], "Queued");
+        assert_eq!(idea["pool"], "Exploit");
+
+        // Verify persisted in DB
+        let db = app_state.db.lock().unwrap();
+        let all = db.list_all_ideas().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "My idea");
+        assert_eq!(all[0].source, "user");
+    }
+
+    #[tokio::test]
+    async fn test_post_retry_idea() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let mut idea = make_test_idea();
+            idea.status = evolver_core::types::IdeaStatus::Failed;
+            db.insert_idea(&idea).unwrap();
+            idea.id.as_str()
+        };
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/ideas/{idea_id}/retry"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cmd["ok"], true);
+
+        // Verify status changed to Queued
+        let db = app_state.db.lock().unwrap();
+        let idea_id_parsed: evolver_core::types::IdeaId =
+            serde_json::from_str(&format!("\"{idea_id}\"")).unwrap();
+        let fetched = db.get_idea(&idea_id_parsed).unwrap().unwrap();
+        assert_eq!(fetched.status, evolver_core::types::IdeaStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn test_post_retry_idea_bad_id() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::post("/ideas/not-a-uuid/retry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // -----------------------------------------------------------------------
+    // Steering and merge control tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_steering_get_empty() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/steering")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let axes: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert!(axes.is_empty()); // no axes seeded yet, _merge_mode is excluded
+    }
+
+    #[tokio::test]
+    async fn test_steering_set_and_get() {
+        let app_state = test_app_state();
+
+        // Set a steering axis
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::put("/steering")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"axis":"security","weight":8}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cmd["ok"], true);
+        assert!(cmd["message"].as_str().unwrap().contains("security"));
+
+        // Get steering axes — should see the one we just set
+        let app2 = router(app_state);
+        let resp = app2
+            .oneshot(
+                Request::get("/steering")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let axes: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(axes.len(), 1);
+        assert_eq!(axes[0]["axis"], "security");
+        assert_eq!(axes[0]["weight"], 8);
+    }
+
+    #[tokio::test]
+    async fn test_steering_weight_validation() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::put("/steering")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"axis":"security","weight":11}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_steering_weight_boundary() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::put("/steering")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"axis":"security","weight":10}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_merge_mode_default_auto() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/merge-mode")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mode: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mode["mode"], "Auto");
+    }
+
+    #[tokio::test]
+    async fn test_merge_mode_set_manual() {
+        let app_state = test_app_state();
+
+        // Set to manual
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::put("/merge-mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"mode":"manual"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Verify it changed
+        let app2 = router(app_state);
+        let resp = app2
+            .oneshot(
+                Request::get("/merge-mode")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mode: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mode["mode"], "Manual");
+    }
+
+    #[tokio::test]
+    async fn test_approve_merge() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let idea = evolver_core::types::Idea {
+                id: evolver_core::types::IdeaId::new(),
+                title: "Test merge idea".to_string(),
+                description: "To be approved".to_string(),
+                idea_type: evolver_core::types::IdeaType::Feature,
+                complexity: evolver_core::types::Complexity::Small,
+                rationale: "Testing".to_string(),
+                files_likely_affected: vec![],
+                status: evolver_core::types::IdeaStatus::MergePending,
+                pool: evolver_core::types::Pool::Exploit,
+                source_agent_id: evolver_core::types::AgentId::new(),
+                generation: 1,
+                scores: None,
+                created_at: chrono::Utc::now(),
+                user_priority: 0,
+                source: "agent".to_string(),
+            };
+            let id = idea.id.as_str();
+            db.insert_idea(&idea).unwrap();
+            id
+        };
+
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/merge-queue/{idea_id}/approve"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cmd["ok"], true);
+        assert_eq!(cmd["message"], "Merge approved");
+
+        // Verify status changed to Merged
+        let db = app_state.db.lock().unwrap();
+        let idea_id_typed: evolver_core::types::IdeaId =
+            serde_json::from_str(&format!("\"{idea_id}\"")).unwrap();
+        let idea = db.get_idea(&idea_id_typed).unwrap().unwrap();
+        assert_eq!(idea.status, evolver_core::types::IdeaStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn test_reject_merge() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let idea = evolver_core::types::Idea {
+                id: evolver_core::types::IdeaId::new(),
+                title: "Test reject idea".to_string(),
+                description: "To be rejected".to_string(),
+                idea_type: evolver_core::types::IdeaType::Feature,
+                complexity: evolver_core::types::Complexity::Small,
+                rationale: "Testing".to_string(),
+                files_likely_affected: vec![],
+                status: evolver_core::types::IdeaStatus::MergePending,
+                pool: evolver_core::types::Pool::Exploit,
+                source_agent_id: evolver_core::types::AgentId::new(),
+                generation: 1,
+                scores: None,
+                created_at: chrono::Utc::now(),
+                user_priority: 0,
+                source: "agent".to_string(),
+            };
+            let id = idea.id.as_str();
+            db.insert_idea(&idea).unwrap();
+            id
+        };
+
+        let app = router(app_state.clone());
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/merge-queue/{idea_id}/reject"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cmd["ok"], true);
+        assert_eq!(cmd["message"], "Merge rejected");
+
+        // Verify status changed to Failed
+        let db = app_state.db.lock().unwrap();
+        let idea_id_typed: evolver_core::types::IdeaId =
+            serde_json::from_str(&format!("\"{idea_id}\"")).unwrap();
+        let idea = db.get_idea(&idea_id_typed).unwrap().unwrap();
+        assert_eq!(idea.status, evolver_core::types::IdeaStatus::Failed);
+
+        // Verify failure record was created
+        let failures = db.list_failure_records().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, "user_rejected");
+    }
+
+    #[tokio::test]
+    async fn test_approve_merge_bad_id() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::post("/merge-queue/not-a-uuid/approve")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_reject_merge_bad_id() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::post("/merge-queue/not-a-uuid/reject")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

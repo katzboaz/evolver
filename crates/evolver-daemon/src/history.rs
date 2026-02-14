@@ -233,6 +233,8 @@ mod tests {
                 generation: 1,
                 scores: None,
                 created_at: chrono::Utc::now(),
+                user_priority: 0,
+                source: "agent".to_string(),
             };
             db.insert_idea(&idea).unwrap();
         }
