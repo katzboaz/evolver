@@ -35,6 +35,8 @@ pub struct IdeationConfig {
     pub max_ideas_per_agent: usize,
     /// Jaccard word-overlap threshold for title deduplication (0.0 .. 1.0).
     pub dedup_threshold: f32,
+    /// Model to use for ideation agents.
+    pub model: String,
 }
 
 impl Default for IdeationConfig {
@@ -43,6 +45,7 @@ impl Default for IdeationConfig {
             max_agents: 5,
             max_ideas_per_agent: 3,
             dedup_threshold: 0.7,
+            model: "claude-sonnet-4-5-20250929".to_string(),
         }
     }
 }
@@ -387,10 +390,12 @@ pub async fn run_ideation<C: ApiClient + 'static>(
         let budget = budget_per_agent.clone();
         let max_ideas = config.max_ideas_per_agent;
 
+        let model = config.model.clone();
         let handle = tokio::spawn(async move {
             let system_prompt = build_system_prompt(&agent, max_ideas);
             let user_message = build_user_message(&ctx);
-            let engine = AgentLoopEngine::new(client, vec![], budget);
+            let engine = AgentLoopEngine::new(client, vec![], budget)
+                .with_model(&model);
             let result = engine.run(&user_message, Some(&system_prompt)).await?;
             parse_ideas_from_json(&result.final_text, agent.id, agent.generation, max_ideas)
         });
@@ -400,14 +405,17 @@ pub async fn run_ideation<C: ApiClient + 'static>(
     let results = futures::future::join_all(handles).await;
 
     let mut all_ideas: Vec<Idea> = Vec::new();
-    for result in results {
+    for (i, result) in results.into_iter().enumerate() {
         match result {
-            Ok(Ok(ideas)) => all_ideas.extend(ideas),
+            Ok(Ok(ideas)) => {
+                tracing::info!(agent_index = i, ideas_count = ideas.len(), "Ideation agent produced ideas");
+                all_ideas.extend(ideas);
+            }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "Ideation agent failed, skipping");
+                tracing::warn!(agent_index = i, error = %e, "Ideation agent failed, skipping");
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Ideation agent task panicked, skipping");
+                tracing::warn!(agent_index = i, error = %e, "Ideation agent task panicked, skipping");
             }
         }
     }
@@ -724,6 +732,7 @@ mod tests {
             max_agents: 5,
             max_ideas_per_agent: 3,
             dedup_threshold: 0.7,
+            ..Default::default()
         };
 
         let output = run_ideation(

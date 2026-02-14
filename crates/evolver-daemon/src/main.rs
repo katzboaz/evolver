@@ -64,6 +64,13 @@ enum RegistryCommands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Initialize tracing from RUST_LOG env var (e.g. RUST_LOG=debug)
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_target(true)
+        .with_writer(std::io::stderr)
+        .init();
+
     let cli = Cli::parse();
     let daemon_url = format!("http://127.0.0.1:{}", cli.port);
 

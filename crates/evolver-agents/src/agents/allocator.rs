@@ -226,15 +226,27 @@ impl AllocationController {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Select according to ratio, respecting max_ideas
+        // Select according to ratio, respecting max_ideas.
+        // If one pool has fewer ideas than its target, give the remaining
+        // slots to the other pool so we always fill up to max_ideas.
         let max = self.config.max_ideas;
         let target_explore = ((max as f32) * explore_ratio).round() as usize;
         let target_exploit = max.saturating_sub(target_explore);
 
+        let actual_explore = target_explore.min(explore_ideas.len());
+        let actual_exploit = target_exploit.min(exploit_ideas.len());
+
+        // Redistribute unused slots
+        let remaining_explore_slots = target_explore - actual_explore;
+        let remaining_exploit_slots = target_exploit - actual_exploit;
+
+        let final_explore = actual_explore + remaining_exploit_slots.min(explore_ideas.len() - actual_explore);
+        let final_exploit = actual_exploit + remaining_explore_slots.min(exploit_ideas.len() - actual_exploit);
+
         let selected_explore: Vec<AllocatedIdea> =
-            explore_ideas.into_iter().take(target_explore).collect();
+            explore_ideas.into_iter().take(final_explore).collect();
         let selected_exploit: Vec<AllocatedIdea> =
-            exploit_ideas.into_iter().take(target_exploit).collect();
+            exploit_ideas.into_iter().take(final_exploit).collect();
 
         let explore_count = selected_explore.len();
         let exploit_count = selected_exploit.len();
@@ -465,10 +477,12 @@ mod tests {
         ];
 
         let result = controller.allocate(ideas, &[], &agent_contexts, &[]);
-        // 30% of 10 = 3 explore slots, 7 exploit slots
-        assert_eq!(result.explore_count, 3);
-        assert_eq!(result.exploit_count, 5); // only 5 exploit available
-        assert_eq!(result.selected.len(), 8);
+        // 30% of 10 = 3 explore slots, 7 exploit slots.
+        // Only 5 exploit ideas available → 2 unused exploit slots redistributed to explore.
+        // Final: 5 explore (3 target + 2 redistributed), 5 exploit.
+        assert_eq!(result.explore_count, 5);
+        assert_eq!(result.exploit_count, 5);
+        assert_eq!(result.selected.len(), 10);
         assert!(!result.ratio_adjusted);
     }
 

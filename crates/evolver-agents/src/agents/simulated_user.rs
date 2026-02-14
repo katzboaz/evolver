@@ -35,6 +35,7 @@ pub async fn run_simulated_user<C: ApiClient>(
     worktree_path: &Path,
     diff: &str,
     budget: BudgetConfig,
+    model: &str,
 ) -> Result<SimulatedUserOutput> {
     let tools: Vec<Box<dyn Tool>> = vec![
         Box::new(BashTool::new(worktree_path.to_path_buf())),
@@ -44,7 +45,8 @@ pub async fn run_simulated_user<C: ApiClient>(
     let system_prompt = build_system_prompt(persona);
     let user_message = build_user_message(persona, diff);
 
-    let engine = AgentLoopEngine::new(client, tools, budget);
+    let engine = AgentLoopEngine::new(client, tools, budget)
+        .with_model(model);
     let result = engine
         .run(&user_message, Some(&system_prompt))
         .await
@@ -418,6 +420,7 @@ mod tests {
             &worktree,
             "+fn handle_error() {}",
             BudgetConfig::unlimited(),
+            "claude-sonnet-4-5-20250929",
         )
         .await
         .unwrap();

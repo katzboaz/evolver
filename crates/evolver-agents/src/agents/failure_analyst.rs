@@ -86,6 +86,7 @@ impl From<&FailureRecord> for RawFailure {
 pub struct FailureAnalystConfig {
     pub min_failures_threshold: usize,
     pub budget: BudgetConfig,
+    pub model: String,
 }
 
 impl Default for FailureAnalystConfig {
@@ -93,6 +94,7 @@ impl Default for FailureAnalystConfig {
         Self {
             min_failures_threshold: DEFAULT_MIN_FAILURES_THRESHOLD,
             budget: BudgetConfig::default(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
         }
     }
 }
@@ -139,7 +141,8 @@ pub async fn run_failure_analyst<C: ApiClient>(
         serde_json::to_string_pretty(&failure_data).unwrap_or_default()
     );
 
-    let engine = AgentLoopEngine::new(client, tools, config.budget);
+    let engine = AgentLoopEngine::new(client, tools, config.budget)
+        .with_model(&config.model);
     let loop_result = engine.run(&user_message, Some(SYSTEM_PROMPT)).await?;
 
     // Parse the response as FailureInsights JSON
@@ -240,6 +243,7 @@ mod tests {
         let config = FailureAnalystConfig {
             min_failures_threshold: 10,
             budget: BudgetConfig::unlimited(),
+            ..Default::default()
         };
 
         let (result, loop_result) =
@@ -285,6 +289,7 @@ mod tests {
         let config = FailureAnalystConfig {
             min_failures_threshold: 0,
             budget: BudgetConfig::unlimited(),
+            ..Default::default()
         };
 
         let (result, _) = run_failure_analyst(mock_client, vec![], &db, config)
@@ -315,6 +320,7 @@ mod tests {
         let config = FailureAnalystConfig {
             min_failures_threshold: 10,
             budget: BudgetConfig::unlimited(),
+            ..Default::default()
         };
 
         let (result, _) = run_failure_analyst(mock_client, vec![], &db, config)

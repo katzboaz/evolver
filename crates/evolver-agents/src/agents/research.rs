@@ -114,8 +114,21 @@ pub async fn run_research<C: ApiClient>(
     axes: &[ImprovementAxis],
     existing_findings: &[ResearchFinding],
 ) -> Result<ResearchOutput, ResearchError> {
+    run_research_with_model(client, tools, budget, axes, existing_findings, "claude-sonnet-4-5-20250929").await
+}
+
+/// Run the research agent with an explicit model selection.
+pub async fn run_research_with_model<C: ApiClient>(
+    client: C,
+    tools: Vec<Box<dyn Tool>>,
+    budget: BudgetConfig,
+    axes: &[ImprovementAxis],
+    existing_findings: &[ResearchFinding],
+    model: &str,
+) -> Result<ResearchOutput, ResearchError> {
     let config = ResearchConfig::default();
-    let engine = AgentLoopEngine::new(client, tools, budget);
+    let engine = AgentLoopEngine::new(client, tools, budget)
+        .with_model(model);
 
     let user_message = build_user_message(axes, existing_findings, &config);
 

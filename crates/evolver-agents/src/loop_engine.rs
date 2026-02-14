@@ -95,7 +95,7 @@ impl<C: ApiClient> AgentLoopEngine<C> {
             client,
             tools,
             budget,
-            model: "claude-sonnet-4-5-20250514".to_string(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
             event_tx: None,
         }
     }

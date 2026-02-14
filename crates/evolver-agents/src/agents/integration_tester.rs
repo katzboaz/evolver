@@ -132,8 +132,10 @@ pub async fn run_integration_test<C: ApiClient>(
     worktree_path: &Path,
     config: IntegrationTestConfig,
     baseline_test_output: Option<&str>,
+    model: &str,
 ) -> Result<IntegrationTestResult, IntegrationTestError> {
-    let engine = AgentLoopEngine::new(client, tools, budget);
+    let engine = AgentLoopEngine::new(client, tools, budget)
+        .with_model(model);
 
     let user_message = build_user_message(worktree_path, &config, baseline_test_output);
 
@@ -412,6 +414,7 @@ mod tests {
             Path::new("/tmp/test-worktree"),
             config,
             Some("test result: ok. 41 passed; 0 failed"),
+            "claude-sonnet-4-5-20250929",
         )
         .await
         .unwrap();
@@ -446,6 +449,7 @@ mod tests {
             Path::new("/tmp/test-worktree"),
             config,
             Some("test result: ok. 42 passed; 0 failed"),
+            "claude-sonnet-4-5-20250929",
         )
         .await
         .unwrap();

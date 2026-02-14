@@ -8,7 +8,7 @@ use evolver_agents::tools::{
     BashTool, FileEditTool, FileReadTool, FileWriteTool, GlobTool, GrepTool, Tool,
 };
 use evolver_agents::agents::discovery::{run_discovery, DiscoveryConfig};
-use evolver_agents::agents::research::run_research;
+use evolver_agents::agents::research::run_research_with_model;
 use evolver_agents::agents::failure_analyst::FailureAnalystConfig;
 use evolver_agents::agents::ideation::{run_ideation, IdeationConfig, IdeationContext};
 use evolver_agents::agents::allocator::{AllocationController, AllocationConfig};
@@ -252,7 +252,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
         }
-        let selected = self.phase_allocate(ideas).await?;
+        let selected = self.phase_allocate(ideas, &axes).await?;
         trace.phases.push(Phase::Allocating);
         trace.ideas_selected = selected.len();
 
@@ -423,7 +423,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         let budget = AgentBudgetConfig::default();
         let existing_findings = vec![];
 
-        match run_research(self.client.clone(), tools, budget, axes, &existing_findings).await {
+        match run_research_with_model(self.client.clone(), tools, budget, axes, &existing_findings, &self.config.general.model).await {
             Ok(output) => Ok(Some(output.brief)),
             Err(e) => {
                 self.emit(DaemonEvent::Error(format!("Research failed: {}", e)));
@@ -532,6 +532,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         let agents = {
             let reg_guard = self.registry.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             let by_role = reg_guard.list_all_agents().unwrap_or_default();
+            tracing::info!(agent_count = by_role.len(), "Loaded agents from registry for ideation");
             by_role
         };
 
@@ -558,10 +559,15 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         };
 
         let budget = AgentBudgetConfig::default();
-        let config = IdeationConfig::default();
+        let config = IdeationConfig {
+            model: self.config.general.model.clone(),
+            ..IdeationConfig::default()
+        };
 
+        tracing::info!("Starting ideation with {} agents, model={}, budget={:?}", agents.len(), config.model, budget);
         match run_ideation(self.client.clone(), budget, agents, context, config).await {
             Ok(output) => {
+                tracing::info!(ideas_count = output.ideas.len(), agents_used = output.agents_used.len(), "Ideation completed");
                 // Store ideas in DB and emit events
                 let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
                 for idea in &output.ideas {
@@ -574,6 +580,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 Ok(output.ideas)
             }
             Err(e) => {
+                tracing::error!(error = %e, "Ideation failed");
                 self.emit(DaemonEvent::Error(format!("Ideation failed: {}", e)));
                 Ok(vec![]) // Empty ideas = skip execution phases
             }
@@ -583,6 +590,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
     async fn phase_allocate(
         &self,
         ideas: Vec<Idea>,
+        axes: &[ImprovementAxis],
     ) -> Result<Vec<Idea>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -609,8 +617,9 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         };
 
         let controller = AllocationController::new(config);
-        let result = controller.allocate(ideas, &[], &[], &[]);
+        let result = controller.allocate(ideas, axes, &[], &[]);
 
+        tracing::info!(selected = result.selected.len(), "Allocation completed");
         // Extract the ideas from AllocatedIdea wrappers
         Ok(result.selected.into_iter().map(|ai| ai.idea).collect())
     }
@@ -630,9 +639,11 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         }
 
         if ideas.is_empty() {
+            tracing::info!("No ideas to execute, skipping");
             return Ok(vec![]);
         }
 
+        tracing::info!(idea_count = ideas.len(), "Starting execution phase");
         let mut results = Vec::new();
         let concurrency = self.config.general.concurrency as usize;
 
@@ -662,8 +673,12 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             // Collect results
             for (idea_id, handle) in handles {
                 match handle.await {
-                    Ok(Ok(result)) => results.push(result),
+                    Ok(Ok(result)) => {
+                        tracing::info!(idea_id = %idea_id, success = result.success, "Worker completed");
+                        results.push(result);
+                    }
                     Ok(Err(e)) => {
+                        tracing::error!(idea_id = %idea_id, error = %e, "Worker failed");
                         self.emit(DaemonEvent::WorkerCompleted {
                             idea_id: idea_id.clone(),
                             success: false,
@@ -673,6 +688,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                         )));
                     }
                     Err(e) => {
+                        tracing::error!(idea_id = %idea_id, error = %e, "Worker panicked");
                         self.emit(DaemonEvent::Error(format!(
                             "Worker panicked for {}: {}", idea_id, e
                         )));
@@ -747,6 +763,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 &worktree_path,
                 config,
                 None,
+                &self.config.general.model,
             ).await {
                 Ok(test_result) => {
                     let validation_cost = test_result.loop_result
@@ -841,6 +858,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                     self.git.project_path(),
                     diff_text,
                     budget.clone(),
+                    &self.config.general.model,
                 ).await {
                     Ok(output) => {
                         let eval_cost = output.agent_result.token_usage.cost_usd;
@@ -1087,8 +1105,10 @@ async fn execute_single_idea<C: ApiClient + Clone>(
     let short_id = &id_str[..8.min(id_str.len())];
     let branch_name = format!("evolver/idea-{short_id}");
 
+    tracing::info!(idea_title = %idea.title, branch = %branch_name, "Creating worktree for idea");
     // Create worktree on a new branch
     let worktree_path = git.create_worktree_branch(&branch_name)?;
+    tracing::info!(worktree = %worktree_path.display(), "Worktree created");
 
     // Emit worker started
     let worker = ActiveWorker {
@@ -1160,8 +1180,20 @@ async fn execute_single_idea<C: ApiClient + Clone>(
     // Remove worktree but keep the branch for validation/merge
     let _ = git.remove_worktree_keep_branch(&branch_name);
 
-    let success = !diff.is_empty() && !loop_result.terminated_early;
+    // A worker is successful if it produced a diff — even if it hit budget limits.
+    // The validation phase will determine if the changes are actually good.
+    let success = !diff.is_empty();
     let cost = loop_result.token_usage.cost_usd;
+    tracing::info!(
+        idea_title = %idea.title,
+        diff_empty = diff.is_empty(),
+        terminated_early = loop_result.terminated_early,
+        termination_reason = ?loop_result.termination_reason,
+        turns = loop_result.turns,
+        cost_usd = cost,
+        success = success,
+        "Worker execution result"
+    );
 
     // Remove worker from active workers in daemon state
     {
