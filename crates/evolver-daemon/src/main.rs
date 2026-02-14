@@ -228,7 +228,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Commands::Tui) => {
-            println!("TUI not yet implemented");
+            evolver_tui::run(&daemon_url).await?;
         }
         Some(Commands::Registry { action }) => match action {
             Some(RegistryCommands::List) => {

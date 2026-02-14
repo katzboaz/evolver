@@ -7,6 +7,7 @@ edition.workspace = true
 evolver-core.workspace = true
 evolver-agents.workspace = true
 evolver-registry.workspace = true
+evolver-tui.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tokio-tungstenite.workspace = true

@@ -73,6 +73,8 @@ pub fn router(state: AppState) -> Router {
         .route("/ideas", get(handle_list_ideas))
         .route("/registry/agents", get(handle_list_agents))
         .route("/registry/agents/{id}", get(handle_get_agent))
+        .route("/registry/search", get(handle_search_agents))
+        .route("/registry/lineage/{id}", get(handle_agent_lineage))
         // History
         .route("/history", get(handle_history))
         // WebSocket
@@ -150,6 +152,30 @@ async fn handle_history(
         [(axum::http::header::CONTENT_TYPE, content_type)],
         report,
     ))
+}
+
+async fn handle_search_agents(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let query = params.get("q").cloned().unwrap_or_default();
+    if query.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let reg = state.registry.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let agents = reg.search_agents(&query).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(agents))
+}
+
+async fn handle_agent_lineage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let agent_id: evolver_core::types::AgentId =
+        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let reg = state.registry.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lineage = reg.get_lineage(&agent_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(lineage))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,5 +504,206 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("<h1>Evolution History</h1>"));
+    }
+
+    #[tokio::test]
+    async fn test_search_agents_empty_query() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/registry/search")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_search_agents_no_results() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/registry/search?q=nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let agents: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(agents.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_search_agents_with_results() {
+        let app_state = test_app_state();
+        {
+            let reg = app_state.registry.lock().unwrap();
+            let agent = evolver_core::types::AgentDefinition {
+                id: evolver_core::types::AgentId::new(),
+                name: "Performance Optimizer".to_string(),
+                generation: 0,
+                parent_id: None,
+                role: evolver_core::types::AgentRole::Ideation,
+                system_prompt: "Focus on reducing latency and memory usage.".to_string(),
+                tool_set: vec!["file_read".to_string()],
+                model: "claude-opus-4-5-20250929".to_string(),
+                temperature: 0.7,
+                max_turns: 50,
+                timeout_seconds: 1800,
+                origin_project: None,
+                origin_domain: vec![],
+                origin_tech_stack: vec![],
+                total_invocations: 0,
+                success_rate: 0.0,
+                avg_quality_score: 0.0,
+                avg_cost_per_invocation: 0.0,
+                ideas_merged_count: 0,
+                status: evolver_core::types::AgentStatus::Active,
+                created_at: chrono::Utc::now(),
+                last_invoked_at: None,
+            };
+            reg.register_agent(&agent).unwrap();
+        }
+        let app = router(app_state);
+        let resp = app
+            .oneshot(
+                Request::get("/registry/search?q=latency")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let agents: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(agents.as_array().unwrap().len(), 1);
+        assert_eq!(agents[0]["name"], "Performance Optimizer");
+    }
+
+    #[tokio::test]
+    async fn test_lineage_bad_id() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/registry/lineage/not-a-uuid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_lineage_empty() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/registry/lineage/00000000-0000-0000-0000-000000000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let lineage: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(lineage.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_lineage_with_parent() {
+        let app_state = test_app_state();
+        let parent_id;
+        let child_id;
+        {
+            let reg = app_state.registry.lock().unwrap();
+            let parent = evolver_core::types::AgentDefinition {
+                id: evolver_core::types::AgentId::new(),
+                name: "parent-agent".to_string(),
+                generation: 0,
+                parent_id: None,
+                role: evolver_core::types::AgentRole::Ideation,
+                system_prompt: "I am the parent.".to_string(),
+                tool_set: vec!["file_read".to_string()],
+                model: "claude-opus-4-5-20250929".to_string(),
+                temperature: 0.7,
+                max_turns: 50,
+                timeout_seconds: 1800,
+                origin_project: None,
+                origin_domain: vec![],
+                origin_tech_stack: vec![],
+                total_invocations: 0,
+                success_rate: 0.0,
+                avg_quality_score: 0.0,
+                avg_cost_per_invocation: 0.0,
+                ideas_merged_count: 0,
+                status: evolver_core::types::AgentStatus::Active,
+                created_at: chrono::Utc::now(),
+                last_invoked_at: None,
+            };
+            parent_id = parent.id;
+            reg.register_agent(&parent).unwrap();
+
+            let child = evolver_core::types::AgentDefinition {
+                id: evolver_core::types::AgentId::new(),
+                name: "child-agent".to_string(),
+                generation: 1,
+                parent_id: Some(parent_id),
+                role: evolver_core::types::AgentRole::Ideation,
+                system_prompt: "I am the child.".to_string(),
+                tool_set: vec!["file_read".to_string()],
+                model: "claude-opus-4-5-20250929".to_string(),
+                temperature: 0.7,
+                max_turns: 50,
+                timeout_seconds: 1800,
+                origin_project: None,
+                origin_domain: vec![],
+                origin_tech_stack: vec![],
+                total_invocations: 0,
+                success_rate: 0.0,
+                avg_quality_score: 0.0,
+                avg_cost_per_invocation: 0.0,
+                ideas_merged_count: 0,
+                status: evolver_core::types::AgentStatus::Active,
+                created_at: chrono::Utc::now(),
+                last_invoked_at: None,
+            };
+            child_id = child.id;
+            reg.register_agent(&child).unwrap();
+        }
+        let app = router(app_state);
+        let resp = app
+            .oneshot(
+                Request::get(&format!("/registry/lineage/{}", child_id.as_str()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let lineage: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = lineage.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        // Ordered by generation DESC: child (gen 1) first, parent (gen 0) second
+        assert_eq!(arr[0]["name"], "child-agent");
+        assert_eq!(arr[1]["name"], "parent-agent");
     }
 }

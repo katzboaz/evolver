@@ -72,12 +72,14 @@ tempfile = "3"
 evolver-core = { path = "crates/evolver-core" }
 evolver-agents = { path = "crates/evolver-agents" }
 evolver-registry = { path = "crates/evolver-registry" }
+evolver-tui = { path = "crates/evolver-tui" }
 
 [dev-dependencies]
 evolver-core = { path = "crates/evolver-core" }
 evolver-agents = { path = "crates/evolver-agents" }
 evolver-registry = { path = "crates/evolver-registry" }
 evolver-daemon = { path = "crates/evolver-daemon" }
+evolver-tui = { path = "crates/evolver-tui" }
 tokio = { version = "1", features = ["full", "test-util"] }
 async-trait = "0.1"
 tempfile = "3"
