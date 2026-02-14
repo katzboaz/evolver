@@ -177,6 +177,173 @@ impl GitManager {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
+    /// Create a worktree on a new branch. The branch is created from HEAD.
+    /// Returns the worktree path.
+    ///
+    /// Unlike `create_worktree`, this takes an explicit branch name (e.g.
+    /// `"evolver/idea-abcd1234"`) and does not prepend `evolver/`.
+    pub fn create_worktree_branch(&self, branch_name: &str) -> Result<PathBuf> {
+        let worktree_path = self.worktree_root.join(branch_name);
+
+        // Create the parent directory if needed
+        if let Some(parent) = worktree_path.parent() {
+            std::fs::create_dir_all(parent)
+                .context("failed to create worktree parent directory")?;
+        }
+
+        let output = Command::new("git")
+            .args(["worktree", "add", "-b", branch_name])
+            .arg(&worktree_path)
+            .current_dir(&self.repo_path)
+            .output()
+            .context("failed to run git worktree add -b")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git worktree add -b failed: {stderr}");
+        }
+
+        Ok(worktree_path)
+    }
+
+    /// Check out an existing branch into a new worktree (no `-b`).
+    /// Returns the worktree path.
+    pub fn checkout_worktree_branch(&self, branch_name: &str) -> Result<PathBuf> {
+        let worktree_path = self.worktree_root.join(branch_name);
+
+        // Create the parent directory if needed
+        if let Some(parent) = worktree_path.parent() {
+            std::fs::create_dir_all(parent)
+                .context("failed to create worktree parent directory")?;
+        }
+
+        let output = Command::new("git")
+            .args(["worktree", "add"])
+            .arg(&worktree_path)
+            .arg(branch_name)
+            .current_dir(&self.repo_path)
+            .output()
+            .context("failed to run git worktree add (checkout)")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git worktree add (checkout) failed: {stderr}");
+        }
+
+        Ok(worktree_path)
+    }
+
+    /// Commit all changes in a worktree with the given message.
+    /// Returns the commit hash.
+    ///
+    /// `worktree_name` is used to locate the worktree under `worktree_root`.
+    pub fn commit_worktree(&self, worktree_name: &str, message: &str) -> Result<String> {
+        let worktree_path = self.worktree_root.join(worktree_name);
+
+        // git add -A
+        let output = Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&worktree_path)
+            .output()
+            .context("failed to run git add -A in worktree")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git add -A failed: {stderr}");
+        }
+
+        // git commit
+        let output = Command::new("git")
+            .args([
+                "-c", "user.name=evolver",
+                "-c", "user.email=evolver@local",
+                "commit", "-m", message, "--allow-empty",
+            ])
+            .current_dir(&worktree_path)
+            .output()
+            .context("failed to run git commit in worktree")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git commit failed: {stderr}");
+        }
+
+        // Get commit hash
+        let hash_output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&worktree_path)
+            .output()
+            .context("failed to get commit hash")?;
+
+        Ok(String::from_utf8_lossy(&hash_output.stdout).trim().to_string())
+    }
+
+    /// Merge a branch into the current branch (main) with `--no-ff`.
+    /// Aborts the merge and returns an error if there are conflicts.
+    pub fn merge_branch(&self, branch_name: &str) -> Result<()> {
+        let output = Command::new("git")
+            .args([
+                "-c", "user.name=evolver",
+                "-c", "user.email=evolver@local",
+                "merge", "--no-ff", "-m",
+                &format!("evolver: merge {}", branch_name),
+                branch_name,
+            ])
+            .current_dir(&self.repo_path)
+            .output()
+            .context("failed to run git merge")?;
+
+        if !output.status.success() {
+            // Abort the failed merge
+            let _ = Command::new("git")
+                .args(["merge", "--abort"])
+                .current_dir(&self.repo_path)
+                .output();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("merge failed: {stderr}");
+        }
+
+        Ok(())
+    }
+
+    /// Delete a local branch.
+    pub fn delete_branch(&self, branch_name: &str) -> Result<()> {
+        let output = Command::new("git")
+            .args(["branch", "-D", branch_name])
+            .current_dir(&self.repo_path)
+            .output()
+            .context("failed to run git branch -D")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git branch -D failed: {stderr}");
+        }
+
+        Ok(())
+    }
+
+    /// Remove a worktree without deleting its branch.
+    ///
+    /// This is used in the branch workflow where we want to keep the branch
+    /// alive for later validation/merge even after the worktree is removed.
+    pub fn remove_worktree_keep_branch(&self, name: &str) -> Result<()> {
+        let worktree_path = self.worktree_root.join(name);
+
+        let output = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree_path)
+            .current_dir(&self.repo_path)
+            .output()
+            .context("failed to run git worktree remove")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("git worktree remove failed: {stderr}");
+        }
+
+        Ok(())
+    }
+
     /// Detect the main branch name (main, master, or whatever HEAD points to).
     fn detect_main_branch(&self) -> Result<String> {
         // Try to get the branch HEAD is on in the main worktree
@@ -271,5 +438,103 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let result = GitManager::new(dir.path());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_create_worktree_branch() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+        let path = git.create_worktree_branch("evolver/idea-abcd1234").unwrap();
+        assert!(path.exists());
+        assert!(path.join(".git").exists());
+    }
+
+    #[test]
+    fn test_checkout_worktree_branch() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+
+        // First create a branch via worktree, then remove worktree but keep branch
+        let path = git.create_worktree_branch("evolver/idea-checkout").unwrap();
+        assert!(path.exists());
+        git.remove_worktree_keep_branch("evolver/idea-checkout").unwrap();
+
+        // Now checkout the existing branch into a new worktree
+        let path2 = git.checkout_worktree_branch("evolver/idea-checkout").unwrap();
+        assert!(path2.exists());
+        assert!(path2.join(".git").exists());
+    }
+
+    #[test]
+    fn test_commit_worktree() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+        let path = git.create_worktree_branch("evolver/idea-commit").unwrap();
+
+        // Create a file in the worktree
+        std::fs::write(path.join("test.txt"), "hello").unwrap();
+
+        // Commit and verify we get a hash
+        let hash = git.commit_worktree("evolver/idea-commit", "test commit").unwrap();
+        assert!(!hash.is_empty());
+        assert!(hash.len() >= 7); // at least short hash length
+    }
+
+    #[test]
+    fn test_merge_branch() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+        let path = git.create_worktree_branch("evolver/idea-merge").unwrap();
+
+        // Make a change and commit
+        std::fs::write(path.join("feature.txt"), "new feature").unwrap();
+        git.commit_worktree("evolver/idea-merge", "add feature").unwrap();
+
+        // Remove worktree but keep branch
+        git.remove_worktree_keep_branch("evolver/idea-merge").unwrap();
+
+        // Merge into main
+        git.merge_branch("evolver/idea-merge").unwrap();
+
+        // Verify the file exists in the main worktree after merge
+        assert!(repo_dir.path().join("feature.txt").exists());
+    }
+
+    #[test]
+    fn test_delete_branch() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+        let _path = git.create_worktree_branch("evolver/idea-delete").unwrap();
+
+        // Remove worktree first (can't delete a branch that has a worktree)
+        git.remove_worktree_keep_branch("evolver/idea-delete").unwrap();
+
+        // Delete the branch
+        git.delete_branch("evolver/idea-delete").unwrap();
+
+        // Verify branch is gone by trying to delete again (should fail)
+        let result = git.delete_branch("evolver/idea-delete");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_remove_worktree_keep_branch() {
+        let repo_dir = setup_git_repo();
+        let git = GitManager::new(repo_dir.path()).unwrap();
+        let path = git.create_worktree_branch("evolver/idea-keep").unwrap();
+
+        // Make a change and commit so the branch diverges from main
+        std::fs::write(path.join("kept.txt"), "data").unwrap();
+        git.commit_worktree("evolver/idea-keep", "keep me").unwrap();
+
+        // Remove worktree but keep branch
+        git.remove_worktree_keep_branch("evolver/idea-keep").unwrap();
+        assert!(!path.exists());
+
+        // Branch should still be alive - we can check out again
+        let path2 = git.checkout_worktree_branch("evolver/idea-keep").unwrap();
+        assert!(path2.exists());
+        // The committed file should be there
+        assert!(path2.join("kept.txt").exists());
     }
 }
