@@ -277,6 +277,7 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Some(Commands::History { format }) => {
+            // Try daemon first
             let client = reqwest::Client::new();
             match client
                 .get(format!("{}/history?format={}", daemon_url, format))
@@ -284,7 +285,24 @@ async fn main() -> anyhow::Result<()> {
                 .await
             {
                 Ok(resp) => println!("{}", resp.text().await?),
-                Err(e) => eprintln!("Could not connect to daemon: {}", e),
+                Err(_) => {
+                    // Daemon not running -- generate offline report from DB
+                    let project_path = std::path::Path::new(&cli.project)
+                        .canonicalize()
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&cli.project));
+                    let db_path =
+                        evolver_core::config::EvolverConfig::project_db_path(&project_path);
+                    if !db_path.exists() {
+                        eprintln!("Project not initialized. Run `evolver init` first.");
+                        std::process::exit(1);
+                    }
+
+                    eprintln!("Daemon not running. Showing basic stats from database...");
+                    let db = evolver_core::db::ProjectDb::open(&db_path)?;
+                    let report =
+                        evolver_daemon::history::generate_basic_stats(&db, &format);
+                    println!("{}", report);
+                }
             }
         }
         Some(Commands::Init) => {
@@ -383,5 +401,27 @@ mod tests {
         let cli = Cli::try_parse_from(["evolver", "--port", "8080", "status"]).unwrap();
         assert_eq!(cli.port, 8080);
         assert!(matches!(cli.command, Some(Commands::Status)));
+    }
+
+    #[test]
+    fn test_cli_parse_history_default_format() {
+        let cli = Cli::try_parse_from(["evolver", "history"]).unwrap();
+        match cli.command {
+            Some(Commands::History { format }) => {
+                assert_eq!(format, "md");
+            }
+            _ => panic!("Expected History command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_history_custom_format() {
+        let cli = Cli::try_parse_from(["evolver", "history", "--format", "html"]).unwrap();
+        match cli.command {
+            Some(Commands::History { format }) => {
+                assert_eq!(format, "html");
+            }
+            _ => panic!("Expected History command"),
+        }
     }
 }
