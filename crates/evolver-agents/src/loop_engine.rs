@@ -165,8 +165,10 @@ impl<C: ApiClient> AgentLoopEngine<C> {
             total_usage = total_usage + TokenUsage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
-                cost_usd: 0.0, // BudgetTracker handles cost calculation
+                cost_usd: 0.0,
             };
+            // Use BudgetTracker's cost calculation for accuracy
+            total_usage.cost_usd = tracker.cost_usd();
 
             self.emit(AgentEvent::TurnComplete {
                 turn,

@@ -167,8 +167,8 @@ async fn test_orchestrator_runs_one_generation() {
 
     let expected_phases = vec![
         Phase::Discovering,
-        Phase::Researching,
         Phase::MiningFailures,
+        Phase::Researching,
         Phase::Ideating,
         Phase::Allocating,
         Phase::Executing,

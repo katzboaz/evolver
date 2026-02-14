@@ -217,22 +217,24 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         let mut trace = GenerationTrace::default();
 
         // ----------------------------------------------------------------
-        // Phase 1-3 : Discover / Research / Mine Failures (concurrent)
+        // Phase 1-2 : Discover / Mine Failures (concurrent)
         // ----------------------------------------------------------------
-        let (axes_result, research_result, failure_result) = tokio::join!(
+        let (axes_result, failure_result) = tokio::join!(
             self.phase_discover(),
-            self.phase_research(),
             self.phase_mine_failures(),
         );
 
         let axes = axes_result?;
         trace.phases.push(Phase::Discovering);
 
-        let brief = research_result?;
-        trace.phases.push(Phase::Researching);
-
         let insights = failure_result?;
         trace.phases.push(Phase::MiningFailures);
+
+        // ----------------------------------------------------------------
+        // Phase 3 : Research (sequential — uses discovery axes)
+        // ----------------------------------------------------------------
+        let brief = self.phase_research(&axes).await?;
+        trace.phases.push(Phase::Researching);
 
         // ----------------------------------------------------------------
         // Phase 4 : Ideate
@@ -392,6 +394,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
     async fn phase_research(
         &self,
+        axes: &[ImprovementAxis],
     ) -> Result<Option<KnowledgeBrief>, OrchestratorError> {
         if self.should_stop() {
             return Err(OrchestratorError::Stopped);
@@ -420,16 +423,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         let budget = AgentBudgetConfig::default();
         let existing_findings = vec![];
 
-        // Use a placeholder axis for general exploration
-        let axes = vec![ImprovementAxis {
-            name: "general".to_string(),
-            description: "Explore potential improvements".to_string(),
-            relevance: 0.7,
-            current_state: "unknown".to_string(),
-            directions: vec![],
-        }];
-
-        match run_research(self.client.clone(), tools, budget, &axes, &existing_findings).await {
+        match run_research(self.client.clone(), tools, budget, axes, &existing_findings).await {
             Ok(output) => Ok(Some(output.brief)),
             Err(e) => {
                 self.emit(DaemonEvent::Error(format!("Research failed: {}", e)));
@@ -847,14 +841,17 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                     diff_text,
                     budget.clone(),
                 ).await {
-                    Ok(output) => EvaluationResult {
-                        idea_id: result.idea_id.clone(),
-                        score: output.scores.aggregate_score as f64,
-                        passed: output.scores.aggregate_score >= 0.5,
-                        feedback: output.scores.feedback,
-                        branch_name: result.branch_name.clone(),
-                        diff: result.diff.clone(),
-                        cost: result.cost,
+                    Ok(output) => {
+                        let eval_cost = output.agent_result.token_usage.cost_usd;
+                        EvaluationResult {
+                            idea_id: result.idea_id.clone(),
+                            score: output.scores.aggregate_score as f64,
+                            passed: output.scores.aggregate_score >= 0.5,
+                            feedback: output.scores.feedback,
+                            branch_name: result.branch_name.clone(),
+                            diff: result.diff.clone(),
+                            cost: result.cost + eval_cost,
+                        }
                     },
                     Err(e) => EvaluationResult {
                         idea_id: result.idea_id.clone(),
@@ -1265,8 +1262,8 @@ mod tests {
 
         let expected = vec![
             Phase::Discovering,
-            Phase::Researching,
             Phase::MiningFailures,
+            Phase::Researching,
             Phase::Ideating,
             Phase::Allocating,
             Phase::Executing,
