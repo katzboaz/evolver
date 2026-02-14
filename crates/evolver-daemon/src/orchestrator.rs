@@ -896,67 +896,86 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             st.phase = Phase::Reviewing;
         }
 
+        // Step 1: Perform git operations (merge/delete) WITHOUT holding the DB lock.
+        // Collect outcomes so we can update the DB afterward.
+        struct ReviewOutcome {
+            idea_id: IdeaId,
+            merged: bool,
+            failure_reason: Option<String>,
+        }
+
+        let mut outcomes = Vec::with_capacity(results.len());
+        for result in results {
+            if result.passed && !result.branch_name.is_empty() {
+                match self.git.merge_branch(&result.branch_name) {
+                    Ok(()) => {
+                        outcomes.push(ReviewOutcome {
+                            idea_id: result.idea_id.clone(),
+                            merged: true,
+                            failure_reason: None,
+                        });
+                    }
+                    Err(e) => {
+                        self.emit(DaemonEvent::Error(format!(
+                            "Merge conflict for {}: {}",
+                            result.idea_id, e
+                        )));
+                        outcomes.push(ReviewOutcome {
+                            idea_id: result.idea_id.clone(),
+                            merged: false,
+                            failure_reason: Some(format!("Merge failed: {}", e)),
+                        });
+                    }
+                }
+            } else if result.passed {
+                // Passed but no branch (shouldn't happen normally)
+                outcomes.push(ReviewOutcome {
+                    idea_id: result.idea_id.clone(),
+                    merged: true,
+                    failure_reason: None,
+                });
+            } else {
+                outcomes.push(ReviewOutcome {
+                    idea_id: result.idea_id.clone(),
+                    merged: false,
+                    failure_reason: Some(result.feedback.clone()),
+                });
+            }
+
+            // Clean up the branch (both passed and failed)
+            if !result.branch_name.is_empty() {
+                let _ = self.git.delete_branch(&result.branch_name);
+            }
+        }
+
+        // Step 2: Update DB under lock (brief, no I/O)
         {
             let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
-            for result in results {
-                if result.passed {
-                    // Attempt to merge the branch into main
-                    if !result.branch_name.is_empty() {
-                        match self.git.merge_branch(&result.branch_name) {
-                            Ok(()) => {
-                                let _ = db_guard.update_idea_status(
-                                    &result.idea_id,
-                                    IdeaStatus::Merged,
-                                );
-                            }
-                            Err(e) => {
-                                // Merge conflict — mark as failed
-                                let _ = db_guard.update_idea_status(
-                                    &result.idea_id,
-                                    IdeaStatus::Failed,
-                                );
-                                let _ = db_guard.insert_failure_record(
-                                    &result.idea_id,
-                                    "merge_conflict",
-                                    &format!("Merge failed: {}", e),
-                                );
-                                self.emit(DaemonEvent::Error(format!(
-                                    "Merge conflict for {}: {}",
-                                    result.idea_id, e
-                                )));
-                            }
-                        }
-                    } else {
-                        let _ = db_guard.update_idea_status(
-                            &result.idea_id,
-                            IdeaStatus::Merged,
-                        );
-                    }
+            for (outcome, result) in outcomes.iter().zip(results.iter()) {
+                if outcome.merged {
+                    let _ = db_guard.update_idea_status(&outcome.idea_id, IdeaStatus::Merged);
                 } else {
-                    let _ = db_guard.update_idea_status(&result.idea_id, IdeaStatus::Failed);
-                    let _ = db_guard.insert_failure_record(
-                        &result.idea_id,
-                        "evaluation_failed",
-                        &result.feedback,
-                    );
-                }
-
-                // Clean up the branch (both passed and failed)
-                if !result.branch_name.is_empty() {
-                    let _ = self.git.delete_branch(&result.branch_name);
+                    let _ = db_guard.update_idea_status(&outcome.idea_id, IdeaStatus::Failed);
+                    let reason = if result.passed { "merge_conflict" } else { "evaluation_failed" };
+                    if let Some(ref details) = outcome.failure_reason {
+                        let _ = db_guard.insert_failure_record(&outcome.idea_id, reason, details);
+                    }
                 }
             }
         }
 
-        // Update daemon state counters
+        // Step 3: Update daemon state counters (use outcomes for merge truth,
+        // results for cost).
         {
             let mut st = self.state.write().await;
-            for result in results {
-                if result.passed {
+            for outcome in &outcomes {
+                if outcome.merged {
                     st.total_ideas_merged += 1;
                 } else {
                     st.total_ideas_failed += 1;
                 }
+            }
+            for result in results {
                 st.total_cost_usd += result.cost;
             }
         }
@@ -1240,9 +1259,9 @@ mod tests {
             .unwrap();
         let git = Arc::new(GitManager::new(tmp.path()).unwrap());
 
-        // Leak the TempDir so the path stays valid for the lifetime of the test.
-        // (In tests this is acceptable.)
-        std::mem::forget(tmp);
+        // Consume TempDir so the directory outlives the test (.keep()
+        // prevents automatic cleanup).
+        let _keep = tmp.keep();
 
         let state = Arc::new(RwLock::new(DaemonState::default()));
         let (ctrl_tx, ctrl_rx) = watch::channel(signal);

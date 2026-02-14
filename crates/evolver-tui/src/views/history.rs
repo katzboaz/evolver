@@ -107,7 +107,7 @@ fn render_real_history(f: &mut Frame, app: &App) {
                 .title(" History Report "),
         )
         .wrap(Wrap { trim: false })
-        .scroll((app.scroll_offset as u16, 0));
+        .scroll((app.scroll_offset.min(u16::MAX as usize) as u16, 0));
     f.render_widget(content, chunks[1]);
 
     let footer = Paragraph::new(" j/k: scroll | 1-8: switch view | q: quit ")
@@ -335,6 +335,7 @@ mod tests {
             generation: 8,
             active_workers: 4,
             is_running: true,
+            ..Default::default()
         });
 
         // Should render without panic even with status data

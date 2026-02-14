@@ -31,6 +31,24 @@ impl Default for BudgetConfig {
     }
 }
 
+/// Per-million-token pricing for cost estimation.
+struct ModelPricing {
+    input_per_m: f64,
+    output_per_m: f64,
+}
+
+/// Return approximate pricing for the given model name.
+fn pricing_for_model(model: &str) -> ModelPricing {
+    if model.contains("opus") {
+        ModelPricing { input_per_m: 15.0, output_per_m: 75.0 }
+    } else if model.contains("haiku") {
+        ModelPricing { input_per_m: 0.80, output_per_m: 4.0 }
+    } else {
+        // Sonnet / unknown — use Sonnet pricing as default
+        ModelPricing { input_per_m: 3.0, output_per_m: 15.0 }
+    }
+}
+
 /// Tracks resource usage against a BudgetConfig.
 #[derive(Debug)]
 pub struct BudgetTracker {
@@ -39,26 +57,38 @@ pub struct BudgetTracker {
     input_tokens_used: u64,
     output_tokens_used: u64,
     cost_usd: f64,
+    input_price_per_m: f64,
+    output_price_per_m: f64,
 }
 
 impl BudgetTracker {
     pub fn new(config: BudgetConfig) -> Self {
+        // Default to Sonnet pricing; callers should use with_model for accuracy.
         Self {
             config,
             turns_used: 0,
             input_tokens_used: 0,
             output_tokens_used: 0,
             cost_usd: 0.0,
+            input_price_per_m: 3.0,
+            output_price_per_m: 15.0,
         }
+    }
+
+    /// Set pricing based on the model name.
+    pub fn with_model(mut self, model: &str) -> Self {
+        let p = pricing_for_model(model);
+        self.input_price_per_m = p.input_per_m;
+        self.output_price_per_m = p.output_per_m;
+        self
     }
 
     pub fn record_turn(&mut self, usage: &Usage) {
         self.turns_used += 1;
         self.input_tokens_used += usage.input_tokens;
         self.output_tokens_used += usage.output_tokens;
-        // Rough cost estimate (Claude Sonnet pricing as baseline)
-        self.cost_usd += (usage.input_tokens as f64 * 3.0 / 1_000_000.0)
-            + (usage.output_tokens as f64 * 15.0 / 1_000_000.0);
+        self.cost_usd += (usage.input_tokens as f64 * self.input_price_per_m / 1_000_000.0)
+            + (usage.output_tokens as f64 * self.output_price_per_m / 1_000_000.0);
     }
 
     pub fn is_exceeded(&self) -> bool {

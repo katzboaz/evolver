@@ -49,6 +49,9 @@ struct StatusResponse {
     generation: u32,
     active_workers: usize,
     is_running: bool,
+    total_ideas_merged: u32,
+    total_ideas_failed: u32,
+    total_cost_usd: f64,
 }
 
 #[derive(Serialize)]
@@ -96,6 +99,9 @@ async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
         generation: daemon_state.current_generation,
         active_workers: daemon_state.active_workers.len(),
         is_running: daemon_state.phase != evolver_core::types::Phase::Idle,
+        total_ideas_merged: daemon_state.total_ideas_merged,
+        total_ideas_failed: daemon_state.total_ideas_failed,
+        total_cost_usd: daemon_state.total_cost_usd,
     })
 }
 

@@ -80,6 +80,7 @@ mod tests {
             generation: 10,
             active_workers: 0,
             is_running: false,
+            ..Default::default()
         });
 
         terminal

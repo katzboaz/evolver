@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -8,12 +10,18 @@ pub struct DaemonClient {
 }
 
 /// Response from the daemon's `/status` endpoint.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct StatusResponse {
     pub phase: String,
     pub generation: u32,
     pub active_workers: usize,
     pub is_running: bool,
+    #[serde(default)]
+    pub total_ideas_merged: u32,
+    #[serde(default)]
+    pub total_ideas_failed: u32,
+    #[serde(default)]
+    pub total_cost_usd: f64,
 }
 
 /// Response from command endpoints (`/run`, `/stop`, `/pause`, `/resume`).
@@ -30,9 +38,14 @@ impl DaemonClient {
     ///
     /// The `base_url` should be something like `http://127.0.0.1:3000`.
     pub fn new(base_url: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            client,
         }
     }
 

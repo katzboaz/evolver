@@ -76,7 +76,7 @@ pub fn render(f: &mut Frame, app: &App) {
     render_workers_panel(f, top_chunks[0], active_workers);
 
     // Render statistics panel
-    render_stats_panel(f, top_chunks[1], generation);
+    render_stats_panel(f, top_chunks[1], app);
 
     // Render activity log
     render_activity_log(f, body_chunks[1]);
@@ -137,45 +137,25 @@ fn render_workers_panel(f: &mut Frame, area: Rect, active_count: usize) {
     f.render_widget(panel, area);
 }
 
-/// Render the statistics panel showing current generation and all-time stats
-fn render_stats_panel(f: &mut Frame, area: Rect, generation: u32) {
-    // Split into current gen stats (top) and all-time stats (bottom)
-    let stats_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
+/// Render the statistics panel showing real stats from daemon state
+fn render_stats_panel(f: &mut Frame, area: Rect, app: &App) {
+    let generation = app.status.as_ref().map(|s| s.generation).unwrap_or(0);
+    let merged = app.status.as_ref().map(|s| s.total_ideas_merged).unwrap_or(0);
+    let failed = app.status.as_ref().map(|s| s.total_ideas_failed).unwrap_or(0);
+    let cost = app.status.as_ref().map(|s| s.total_cost_usd).unwrap_or(0.0);
+    let total = merged + failed;
+    let success_rate = if total > 0 {
+        (merged as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
 
-    // Current generation stats (mock data)
-    let gen_stats = vec![
-        format!("Ideas Proposed: {}", 127),
-        format!("Ideas Selected: {}", 8),
-        format!("Tests Passed: {}", 5),
-        format!("Tests Failed: {}", 3),
-        format!("Cost: ${:.2}", 0.42),
-    ];
-
-    let gen_items: Vec<ListItem> = gen_stats
-        .iter()
-        .map(|s| ListItem::new(s.as_str()))
-        .collect();
-
-    let gen_list = List::new(gen_items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" Generation {} ", generation))
-                .style(Style::default().fg(Color::Yellow)),
-        );
-
-    f.render_widget(gen_list, stats_chunks[0]);
-
-    // All-time aggregate stats (mock data)
     let all_stats = vec![
-        format!("Total Generations: {}", generation),
-        format!("Total Ideas: {}", 5234),
-        format!("Success Rate: {:.1}%", 62.3),
-        format!("Failures: {}", 1973),
-        format!("Total Cost: ${:.2}", 127.58),
+        format!("Generations: {}", generation),
+        format!("Merged: {}", merged),
+        format!("Failed: {}", failed),
+        format!("Success Rate: {:.1}%", success_rate),
+        format!("Cost: ${:.2}", cost),
     ];
 
     let all_items: Vec<ListItem> = all_stats
@@ -187,11 +167,11 @@ fn render_stats_panel(f: &mut Frame, area: Rect, generation: u32) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" All Time ")
+                .title(format!(" Stats (Gen {}) ", generation))
                 .style(Style::default().fg(Color::Cyan)),
         );
 
-    f.render_widget(all_list, stats_chunks[1]);
+    f.render_widget(all_list, area);
 }
 
 /// Render the activity log showing recent events
@@ -323,6 +303,7 @@ mod tests {
             generation: 42,
             active_workers: 2,
             is_running: true,
+            ..Default::default()
         });
 
         terminal
@@ -350,6 +331,7 @@ mod tests {
             generation: 0,
             active_workers: 0,
             is_running: false,
+            ..Default::default()
         });
 
         terminal

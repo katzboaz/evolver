@@ -221,8 +221,9 @@ impl App {
                 self.scroll_offset = 0;
             }
             KeyCode::Char('G') => {
-                // Jump to bottom
-                self.scroll_offset = usize::MAX;
+                // Jump to bottom — use a large-but-safe value; views clamp
+                // against their actual content length.
+                self.scroll_offset = 100_000;
             }
             KeyCode::Char('?') => {
                 // Toggle help
@@ -533,7 +534,7 @@ mod tests {
         assert_eq!(app.scroll_offset, 0);
 
         app.handle_key(char_key('G'));
-        assert_eq!(app.scroll_offset, usize::MAX);
+        assert_eq!(app.scroll_offset, 100_000);
     }
 
     #[test]

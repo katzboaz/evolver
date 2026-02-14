@@ -268,6 +268,7 @@ mod tests {
             generation: 5,
             active_workers: 2,
             is_running: true,
+            ..Default::default()
         });
 
         let result = terminal.draw(|f| render(f, &app));
@@ -298,6 +299,7 @@ mod tests {
             generation: 10,
             active_workers: 4,
             is_running: true,
+            ..Default::default()
         });
 
         let result = terminal.draw(|f| render(f, &app));
@@ -353,6 +355,7 @@ mod tests {
             generation: 1,
             active_workers: 1,
             is_running: true,
+            ..Default::default()
         });
 
         let result = terminal.draw(|f| render(f, &app));
@@ -367,18 +370,21 @@ mod tests {
                 generation: 0,
                 active_workers: 0,
                 is_running: false,
+                ..Default::default()
             },
             StatusResponse {
                 phase: "evolving".to_string(),
                 generation: 42,
                 active_workers: 8,
                 is_running: true,
+                ..Default::default()
             },
             StatusResponse {
                 phase: "paused".to_string(),
                 generation: 100,
                 active_workers: 3,
                 is_running: false,
+                ..Default::default()
             },
         ];
 
@@ -491,6 +497,7 @@ mod tests {
             generation: 7,
             active_workers: 3,
             is_running: true,
+            ..Default::default()
         });
 
         let result = terminal.draw(|f| {

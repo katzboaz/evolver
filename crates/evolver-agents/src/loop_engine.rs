@@ -121,7 +121,7 @@ impl<C: ApiClient> AgentLoopEngine<C> {
         user_message: &str,
         system_prompt: Option<&str>,
     ) -> Result<AgentLoopResult, LoopError> {
-        let mut tracker = BudgetTracker::new(self.budget.clone());
+        let mut tracker = BudgetTracker::new(self.budget.clone()).with_model(&self.model);
         let mut messages: Vec<Message> = vec![Message {
             role: "user".to_string(),
             content: vec![ContentBlock::Text {

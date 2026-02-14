@@ -469,6 +469,7 @@ mod tests {
             generation: 5,
             active_workers: 3,
             is_running: true,
+            ..Default::default()
         });
 
         terminal

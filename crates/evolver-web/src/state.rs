@@ -37,7 +37,7 @@ impl WebAppState {
         self.daemon_url
             .lock()
             .map(|url| url.clone())
-            .unwrap_or_else(|_| String::from("http://localhost:3000"))
+            .unwrap_or_else(|_| String::from("http://127.0.0.1:3742"))
     }
 
     /// Update the status cache with new status JSON.
@@ -80,7 +80,7 @@ impl WebAppState {
 
 impl Default for WebAppState {
     fn default() -> Self {
-        Self::new(String::from("http://localhost:3000"))
+        Self::new(String::from("http://127.0.0.1:3742"))
     }
 }
 
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn test_default_state() {
         let state = WebAppState::default();
-        assert_eq!(state.get_daemon_url(), "http://localhost:3000");
+        assert_eq!(state.get_daemon_url(), "http://127.0.0.1:3742");
         assert_eq!(state.get_status(), None);
         assert!(state.get_events().is_empty());
     }
