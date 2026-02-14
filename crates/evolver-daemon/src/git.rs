@@ -20,6 +20,11 @@ pub struct GitManager {
 }
 
 impl GitManager {
+    /// Get the project/repo root path.
+    pub fn project_path(&self) -> &Path {
+        &self.repo_path
+    }
+
     /// Open an existing git repository.
     pub fn new(repo_path: &Path) -> Result<Self> {
         // Validate it's a git repo by running git status

@@ -109,8 +109,8 @@ fn build_orchestrator_with_max_generations(
 ) {
     let mut config = EvolverConfig::default();
     config.general.max_generations = max_generations;
-    let db = Arc::new(ProjectDb::open_in_memory().expect("db"));
-    let registry = Arc::new(Registry::open_in_memory().expect("registry"));
+    let db = Arc::new(Mutex::new(ProjectDb::open_in_memory().expect("db")));
+    let registry = Arc::new(Mutex::new(Registry::open_in_memory().expect("registry")));
     let (_tmp_dir, git) = setup_temp_git_repo();
     let git = Arc::new(git);
     let state = Arc::new(RwLock::new(DaemonState::default()));
@@ -472,8 +472,8 @@ async fn test_orchestrator_updates_shared_state_for_server() {
     use tower::ServiceExt;
 
     // Set up shared state.
-    let db = Arc::new(ProjectDb::open_in_memory().unwrap());
-    let registry = Arc::new(Registry::open_in_memory().unwrap());
+    let db = Arc::new(Mutex::new(ProjectDb::open_in_memory().unwrap()));
+    let registry = Arc::new(Mutex::new(Registry::open_in_memory().unwrap()));
     let state = Arc::new(RwLock::new(DaemonState::default()));
     let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
     let (evt_tx, _evt_rx) = broadcast::channel(128);

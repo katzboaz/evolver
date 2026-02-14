@@ -70,23 +70,127 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Commands::Run {
             generations,
-            api_key: _,
+            api_key,
         }) => {
-            println!("Starting evolver daemon on port {}...", cli.port);
-            println!("Project: {}", cli.project);
-            println!(
-                "Generations: {}",
-                if generations == 0 {
-                    "unlimited".to_string()
-                } else {
-                    generations.to_string()
+            // Resolve API key
+            let api_key = api_key
+                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .expect("ANTHROPIC_API_KEY required (via --api-key or env)");
+
+            let project_path = std::path::Path::new(&cli.project).canonicalize()
+                .unwrap_or_else(|_| std::path::PathBuf::from(&cli.project));
+
+            // Load config
+            let config_path = evolver_core::config::EvolverConfig::project_config_path(&project_path);
+            let mut config = evolver_core::config::EvolverConfig::load_or_default(&config_path);
+            if generations > 0 {
+                config.general.max_generations = generations;
+            }
+
+            // Open databases (two separate connections for orchestrator and HTTP server)
+            let db_path = evolver_core::config::EvolverConfig::project_db_path(&project_path);
+            if !db_path.exists() {
+                eprintln!("Project not initialized. Run `evolver init` first.");
+                std::process::exit(1);
+            }
+            let orch_db = std::sync::Arc::new(std::sync::Mutex::new(
+                evolver_core::db::ProjectDb::open(&db_path)?
+            ));
+            let server_db = std::sync::Arc::new(std::sync::Mutex::new(
+                evolver_core::db::ProjectDb::open(&db_path)?
+            ));
+
+            // Open registry (two separate connections)
+            let registry_path = evolver_core::config::EvolverConfig::global_registry_path();
+            let orch_registry = std::sync::Arc::new(std::sync::Mutex::new(
+                evolver_registry::registry::Registry::open(&registry_path)?
+            ));
+            let server_registry = std::sync::Arc::new(std::sync::Mutex::new(
+                evolver_registry::registry::Registry::open(&registry_path)?
+            ));
+
+            // Git manager
+            let git = std::sync::Arc::new(
+                evolver_daemon::git::GitManager::new(&project_path)?
+            );
+
+            // Shared daemon state
+            let state = std::sync::Arc::new(tokio::sync::RwLock::new(
+                evolver_core::state::DaemonState {
+                    started_at: Some(chrono::Utc::now()),
+                    ..Default::default()
                 }
+            ));
+
+            // Control channels
+            let (ctrl_tx, ctrl_rx) = tokio::sync::watch::channel(
+                evolver_daemon::orchestrator::ControlSignal::Run
             );
-            // TODO: Initialize and start daemon + orchestrator
-            println!(
-                "Daemon startup not yet wired. Use HTTP API at {}",
-                daemon_url
+            let (evt_tx, _evt_rx) = tokio::sync::broadcast::channel(256);
+
+            // API client
+            let client = evolver_agents::api::AnthropicClient::new(api_key);
+
+            // Build orchestrator
+            let mut orchestrator = evolver_daemon::orchestrator::Orchestrator::new(
+                config.clone(),
+                client,
+                orch_db,
+                orch_registry,
+                git,
+                state.clone(),
+                ctrl_rx,
+                evt_tx.clone(),
             );
+
+            // Build HTTP server state
+            let app_state = evolver_daemon::server::AppState {
+                db: server_db,
+                registry: server_registry,
+                config: std::sync::Arc::new(config.clone()),
+                state: state.clone(),
+                control_tx: ctrl_tx,
+                event_tx: evt_tx,
+            };
+
+            let router = evolver_daemon::server::router(app_state);
+
+            println!("Starting evolver daemon on port {}...", cli.port);
+            println!("Project: {}", project_path.display());
+            println!("Generations: {}", if config.general.max_generations == 0 {
+                "unlimited".to_string()
+            } else {
+                config.general.max_generations.to_string()
+            });
+
+            // Start HTTP server
+            let listener = tokio::net::TcpListener::bind(
+                format!("0.0.0.0:{}", cli.port)
+            ).await?;
+            println!("HTTP API: http://127.0.0.1:{}", cli.port);
+
+            // Spawn orchestrator in background
+            let orch_handle = tokio::spawn(async move {
+                if let Err(e) = orchestrator.run().await {
+                    eprintln!("Orchestrator error: {}", e);
+                }
+                println!("Evolution complete.");
+            });
+
+            // Run HTTP server until shutdown
+            tokio::select! {
+                result = axum::serve(listener, router) => {
+                    if let Err(e) = result {
+                        eprintln!("Server error: {}", e);
+                    }
+                }
+                _ = orch_handle => {
+                    println!("Orchestrator finished, shutting down server.");
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nReceived Ctrl-C, shutting down...");
+                }
+            }
         }
         Some(Commands::Status) => {
             let client = reqwest::Client::new();

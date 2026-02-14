@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use thiserror::Error;
 
@@ -110,9 +110,9 @@ pub struct Orchestrator<C: ApiClient> {
     #[allow(dead_code)]
     client: C,
     #[allow(dead_code)]
-    db: Arc<ProjectDb>,
+    db: Arc<Mutex<ProjectDb>>,
     #[allow(dead_code)]
-    registry: Arc<Registry>,
+    registry: Arc<Mutex<Registry>>,
     #[allow(dead_code)]
     git: Arc<GitManager>,
     state: Arc<RwLock<DaemonState>>,
@@ -125,8 +125,8 @@ impl<C: ApiClient> Orchestrator<C> {
     pub fn new(
         config: EvolverConfig,
         client: C,
-        db: Arc<ProjectDb>,
-        registry: Arc<Registry>,
+        db: Arc<Mutex<ProjectDb>>,
+        registry: Arc<Mutex<Registry>>,
         git: Arc<GitManager>,
         state: Arc<RwLock<DaemonState>>,
         control_rx: tokio::sync::watch::Receiver<ControlSignal>,
@@ -582,8 +582,8 @@ mod tests {
     ) {
         let config = EvolverConfig::default();
         let client = MockClient;
-        let db = Arc::new(ProjectDb::open_in_memory().unwrap());
-        let registry = Arc::new(Registry::open_in_memory().unwrap());
+        let db = Arc::new(Mutex::new(ProjectDb::open_in_memory().unwrap()));
+        let registry = Arc::new(Mutex::new(Registry::open_in_memory().unwrap()));
 
         // GitManager requires a real repo, but we never call git methods in
         // stubs, so we use a temporary git repo.
