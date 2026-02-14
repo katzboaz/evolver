@@ -92,6 +92,8 @@ pub struct ValidationResult {
     pub idea_id: IdeaId,
     pub passed: bool,
     pub details: String,
+    pub branch_name: String,
+    pub diff: String,
     pub cost: f64,
 }
 
@@ -710,18 +712,16 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 return Err(OrchestratorError::Stopped);
             }
 
-            // Create worktree for testing
-            let worktree_name = format!(
-                "validate-{}",
-                &result.idea_id.to_string()[..8.min(result.idea_id.to_string().len())]
-            );
-            let worktree_path = match self.git.create_worktree(&worktree_name) {
+            // Check out the worker's existing branch into a worktree for testing
+            let worktree_path = match self.git.checkout_worktree_branch(&result.branch_name) {
                 Ok(p) => p,
                 Err(e) => {
                     validations.push(ValidationResult {
                         idea_id: result.idea_id.clone(),
                         passed: false,
-                        details: format!("Failed to create worktree: {}", e),
+                        details: format!("Failed to checkout branch worktree: {}", e),
+                        branch_name: result.branch_name.clone(),
+                        diff: result.diff.clone(),
                         cost: 0.0,
                     });
                     continue;
@@ -754,17 +754,22 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                     idea_id: result.idea_id.clone(),
                     passed: test_result.passed,
                     details: test_result.summary,
+                    branch_name: result.branch_name.clone(),
+                    diff: result.diff.clone(),
                     cost: 0.0,
                 },
                 Err(e) => ValidationResult {
                     idea_id: result.idea_id.clone(),
                     passed: false,
                     details: format!("Test runner error: {}", e),
+                    branch_name: result.branch_name.clone(),
+                    diff: result.diff.clone(),
                     cost: 0.0,
                 },
             };
 
-            let _ = self.git.remove_worktree(&worktree_name);
+            // Remove worktree but keep branch for merge phase
+            let _ = self.git.remove_worktree_keep_branch(&result.branch_name);
             validations.push(validation);
         }
 
