@@ -17,7 +17,7 @@ use ratatui::prelude::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use app::{ActivityEvent, App, AppCommand, EventLevel, View};
+use app::{ActivityEvent, App, AppCommand, EventLevel, UserAction, View};
 use client::{DaemonClient, StatusResponse};
 
 /// Run the TUI application against the given daemon URL.
@@ -187,6 +187,8 @@ enum PollResult {
     Agents(Vec<serde_json::Value>),
     History(String),
     Failures(Vec<serde_json::Value>),
+    Steering(Vec<serde_json::Value>),
+    MergeMode(String),
 }
 
 /// Spawn a background task that periodically polls the daemon HTTP API
@@ -231,6 +233,14 @@ fn spawn_http_poller(
                     }
                 }
                 _ => {}
+            }
+
+            // Always poll steering and merge mode (needed for action dispatch)
+            if let Ok(steering) = client.get_steering().await {
+                let _ = tx.send(PollResult::Steering(steering));
+            }
+            if let Ok(mode) = client.get_merge_mode().await {
+                let _ = tx.send(PollResult::MergeMode(mode));
             }
         }
     });
@@ -310,6 +320,47 @@ async fn run_loop(
                             AppCommand::Stop => { let _ = client.send_stop().await; }
                         }
                     }
+
+                    // Dispatch any pending user actions to the daemon
+                    let actions = app.drain_actions();
+                    for action in actions {
+                        match action {
+                            UserAction::SetPriority { idea_id, priority } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.set_idea_priority(&idea_id, priority).await; });
+                            }
+                            UserAction::DeleteIdea { idea_id } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.set_idea_priority(&idea_id, -99).await; });
+                            }
+                            UserAction::AddIdea { title, description } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.add_idea(&title, &description).await; });
+                            }
+                            UserAction::RetryIdea { idea_id } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.retry_idea(&idea_id).await; });
+                            }
+                            UserAction::SetAxisWeight { axis, weight } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.set_axis_weight(&axis, weight).await; });
+                            }
+                            UserAction::ToggleMergeMode => {
+                                let new_mode = if app.merge_mode == "Auto" { "manual" } else { "auto" };
+                                let c = client.clone();
+                                let mode = new_mode.to_string();
+                                tokio::spawn(async move { let _ = c.set_merge_mode(&mode).await; });
+                            }
+                            UserAction::ApproveMerge { idea_id } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.approve_merge(&idea_id).await; });
+                            }
+                            UserAction::RejectMerge { idea_id } => {
+                                let c = client.clone();
+                                tokio::spawn(async move { let _ = c.reject_merge(&idea_id).await; });
+                            }
+                        }
+                    }
                 }
             }
             Some(result) = poll_rx.recv() => {
@@ -325,6 +376,8 @@ async fn run_loop(
                     PollResult::Agents(agents) => { app.agents = agents; }
                     PollResult::History(text) => { app.history_text = text; }
                     PollResult::Failures(failures) => { app.failures = failures; }
+                    PollResult::Steering(steering) => { app.steering = steering; }
+                    PollResult::MergeMode(mode) => { app.merge_mode = mode; }
                 }
             }
             Some(event) = ws_rx.recv() => {
