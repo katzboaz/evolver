@@ -58,6 +58,29 @@ pub enum AppCommand {
     Stop,
 }
 
+/// State for inline text input (e.g., adding an idea).
+#[derive(Debug, Clone)]
+pub struct InputState {
+    pub prompt: String,
+    pub buffer: String,
+    pub cursor: usize,
+    pub field_index: usize,
+    pub fields: Vec<String>,
+}
+
+/// Actions the TUI can dispatch to the daemon.
+#[derive(Debug, Clone)]
+pub enum UserAction {
+    SetPriority { idea_id: String, priority: i32 },
+    DeleteIdea { idea_id: String },
+    AddIdea { title: String, description: String },
+    RetryIdea { idea_id: String },
+    SetAxisWeight { axis: String, weight: u32 },
+    ToggleMergeMode,
+    ApproveMerge { idea_id: String },
+    RejectMerge { idea_id: String },
+}
+
 /// Main application state for the TUI.
 pub struct App {
     /// Currently active view.
@@ -86,6 +109,14 @@ pub struct App {
     pub history_text: String,
     /// Failure records fetched from the daemon.
     pub failures: Vec<serde_json::Value>,
+    /// Active input mode state (None when not in input mode).
+    pub input_mode: Option<InputState>,
+    /// Steering axes fetched from the daemon.
+    pub steering: Vec<serde_json::Value>,
+    /// Current merge mode ("Auto" or "Manual").
+    pub merge_mode: String,
+    /// Pending actions to dispatch to the daemon.
+    pub pending_actions: Vec<UserAction>,
 }
 
 impl App {
@@ -105,6 +136,10 @@ impl App {
             agents: Vec::new(),
             history_text: String::new(),
             failures: Vec::new(),
+            input_mode: None,
+            steering: Vec::new(),
+            merge_mode: "Auto".to_string(),
+            pending_actions: Vec::new(),
         }
     }
 
@@ -192,6 +227,31 @@ impl App {
         }
     }
 
+    /// Get the ID of the currently selected idea (based on view and scroll offset).
+    fn selected_idea_id(&self) -> Option<String> {
+        let idx = self.scroll_offset();
+        self.ideas
+            .get(idx)
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// Get current priority of the selected idea.
+    fn current_idea_priority(&self) -> i32 {
+        let idx = self.scroll_offset();
+        self.ideas
+            .get(idx)
+            .and_then(|v| v.get("user_priority"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32
+    }
+
+    /// Drain pending actions (called by the main loop to dispatch to daemon).
+    pub fn drain_actions(&mut self) -> Vec<UserAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+
     /// Handle a key event, returning an optional command to dispatch to the daemon.
     ///
     /// Key bindings:
@@ -216,6 +276,50 @@ impl App {
     /// - `p`         : send Pause command
     /// - `s`         : send Stop command
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppCommand> {
+        // Input mode: text entry (highest priority)
+        if let Some(ref mut input) = self.input_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.input_mode = None;
+                    return None;
+                }
+                KeyCode::Enter => {
+                    input.fields.push(input.buffer.clone());
+                    input.buffer.clear();
+                    input.cursor = 0;
+                    input.field_index += 1;
+                    if input.field_index == 1 {
+                        input.prompt = "Description: ".to_string();
+                    } else {
+                        // All fields collected — dispatch action
+                        let title = input.fields[0].clone();
+                        let desc = input.fields.get(1).cloned().unwrap_or_default();
+                        self.input_mode = None;
+                        self.pending_actions.push(UserAction::AddIdea {
+                            title,
+                            description: desc,
+                        });
+                    }
+                    return None;
+                }
+                KeyCode::Backspace => {
+                    if input.cursor > 0 {
+                        input.cursor -= 1;
+                        input.buffer.remove(input.cursor);
+                    }
+                    return None;
+                }
+                KeyCode::Char(c) => {
+                    input.buffer.insert(input.cursor, c);
+                    input.cursor += 1;
+                    return None;
+                }
+                _ => {
+                    return None;
+                }
+            }
+        }
+
         // Command mode has different key handling
         if self.command_mode {
             match key.code {
@@ -295,6 +399,58 @@ impl App {
                 // Enter command mode
                 self.command_mode = true;
                 self.command_input.clear();
+            }
+            // Context-sensitive action keys (Ideas view)
+            KeyCode::Char('+') if self.current_view == View::Ideas => {
+                if let Some(id) = self.selected_idea_id() {
+                    let priority = self.current_idea_priority() + 1;
+                    self.pending_actions.push(UserAction::SetPriority {
+                        idea_id: id,
+                        priority,
+                    });
+                }
+            }
+            KeyCode::Char('-') if self.current_view == View::Ideas => {
+                if let Some(id) = self.selected_idea_id() {
+                    let priority = self.current_idea_priority() - 1;
+                    self.pending_actions.push(UserAction::SetPriority {
+                        idea_id: id,
+                        priority,
+                    });
+                }
+            }
+            KeyCode::Char('d') if self.current_view == View::Ideas => {
+                if let Some(id) = self.selected_idea_id() {
+                    self.pending_actions.push(UserAction::DeleteIdea { idea_id: id });
+                }
+            }
+            KeyCode::Char('a') if self.current_view == View::Ideas => {
+                self.input_mode = Some(InputState {
+                    prompt: "Idea title: ".to_string(),
+                    buffer: String::new(),
+                    cursor: 0,
+                    field_index: 0,
+                    fields: Vec::new(),
+                });
+            }
+            KeyCode::Char('R') if self.current_view == View::Ideas => {
+                if let Some(id) = self.selected_idea_id() {
+                    self.pending_actions.push(UserAction::RetryIdea { idea_id: id });
+                }
+            }
+            // Context-sensitive action keys (MergeQueue view)
+            KeyCode::Char('y') if self.current_view == View::MergeQueue => {
+                if let Some(id) = self.selected_idea_id() {
+                    self.pending_actions.push(UserAction::ApproveMerge { idea_id: id });
+                }
+            }
+            KeyCode::Char('n') if self.current_view == View::MergeQueue => {
+                if let Some(id) = self.selected_idea_id() {
+                    self.pending_actions.push(UserAction::RejectMerge { idea_id: id });
+                }
+            }
+            KeyCode::Char('m') if self.current_view == View::MergeQueue => {
+                self.pending_actions.push(UserAction::ToggleMergeMode);
             }
             KeyCode::Char('r') => return Some(AppCommand::Run),
             KeyCode::Char('p') => return Some(AppCommand::Pause),
@@ -846,6 +1002,10 @@ mod tests {
         assert!(app.agents.is_empty());
         assert!(app.history_text.is_empty());
         assert!(app.failures.is_empty());
+        assert!(app.input_mode.is_none());
+        assert!(app.steering.is_empty());
+        assert_eq!(app.merge_mode, "Auto");
+        assert!(app.pending_actions.is_empty());
     }
 
     // ===========================================================================
@@ -963,5 +1123,347 @@ mod tests {
         let cmd = app.handle_key(char_key('q'));
         assert_eq!(cmd, None);
         assert!(app.should_quit);
+    }
+
+    // ===========================================================================
+    // Tests for input mode and action dispatching
+    // ===========================================================================
+
+    #[test]
+    fn test_input_mode_esc_cancels() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: "test".to_string(),
+            cursor: 4,
+            field_index: 0,
+            fields: vec![],
+        });
+        app.handle_key(special_key(KeyCode::Esc));
+        assert!(app.input_mode.is_none());
+    }
+
+    #[test]
+    fn test_input_mode_typing() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: String::new(),
+            cursor: 0,
+            field_index: 0,
+            fields: vec![],
+        });
+        app.handle_key(char_key('h'));
+        app.handle_key(char_key('i'));
+        assert_eq!(app.input_mode.as_ref().unwrap().buffer, "hi");
+        assert_eq!(app.input_mode.as_ref().unwrap().cursor, 2);
+    }
+
+    #[test]
+    fn test_input_mode_backspace() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: "hello".to_string(),
+            cursor: 5,
+            field_index: 0,
+            fields: vec![],
+        });
+        app.handle_key(special_key(KeyCode::Backspace));
+        assert_eq!(app.input_mode.as_ref().unwrap().buffer, "hell");
+        assert_eq!(app.input_mode.as_ref().unwrap().cursor, 4);
+    }
+
+    #[test]
+    fn test_input_mode_backspace_at_start() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: String::new(),
+            cursor: 0,
+            field_index: 0,
+            fields: vec![],
+        });
+        app.handle_key(special_key(KeyCode::Backspace));
+        assert_eq!(app.input_mode.as_ref().unwrap().buffer, "");
+        assert_eq!(app.input_mode.as_ref().unwrap().cursor, 0);
+    }
+
+    #[test]
+    fn test_input_mode_enter_advances_field() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Idea title: ".to_string(),
+            buffer: "My idea".to_string(),
+            cursor: 7,
+            field_index: 0,
+            fields: vec![],
+        });
+        app.handle_key(special_key(KeyCode::Enter));
+        // Should advance to field 1 (description)
+        let input = app.input_mode.as_ref().unwrap();
+        assert_eq!(input.field_index, 1);
+        assert_eq!(input.prompt, "Description: ");
+        assert!(input.buffer.is_empty());
+        assert_eq!(input.fields, vec!["My idea"]);
+    }
+
+    #[test]
+    fn test_add_idea_action_dispatched() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        // Press 'a' to enter input mode
+        app.handle_key(char_key('a'));
+        assert!(app.input_mode.is_some());
+        // Type title
+        for c in "My idea".chars() {
+            app.handle_key(char_key(c));
+        }
+        app.handle_key(special_key(KeyCode::Enter));
+        // Type description
+        for c in "Details".chars() {
+            app.handle_key(char_key(c));
+        }
+        app.handle_key(special_key(KeyCode::Enter));
+        // Should have dispatched action
+        assert!(app.input_mode.is_none());
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::AddIdea { title, description } => {
+                assert_eq!(title, "My idea");
+                assert_eq!(description, "Details");
+            }
+            _ => panic!("Expected AddIdea action"),
+        }
+    }
+
+    #[test]
+    fn test_priority_keys_only_on_ideas_view() {
+        let mut app = App::new();
+        app.switch_view(View::Dashboard);
+        app.handle_key(char_key('+'));
+        assert!(app.drain_actions().is_empty());
+    }
+
+    #[test]
+    fn test_priority_plus_on_ideas_view_with_ideas() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-123",
+            "user_priority": 0
+        })];
+        app.handle_key(char_key('+'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::SetPriority { idea_id, priority } => {
+                assert_eq!(idea_id, "idea-123");
+                assert_eq!(*priority, 1);
+            }
+            _ => panic!("Expected SetPriority action"),
+        }
+    }
+
+    #[test]
+    fn test_priority_minus_on_ideas_view_with_ideas() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-456",
+            "user_priority": 1
+        })];
+        app.handle_key(char_key('-'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::SetPriority { idea_id, priority } => {
+                assert_eq!(idea_id, "idea-456");
+                assert_eq!(*priority, 0);
+            }
+            _ => panic!("Expected SetPriority action"),
+        }
+    }
+
+    #[test]
+    fn test_delete_key_on_ideas_view() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-789",
+            "user_priority": 0
+        })];
+        app.handle_key(char_key('d'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::DeleteIdea { idea_id } => {
+                assert_eq!(idea_id, "idea-789");
+            }
+            _ => panic!("Expected DeleteIdea action"),
+        }
+    }
+
+    #[test]
+    fn test_retry_key_on_ideas_view() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-retry",
+            "user_priority": 0,
+            "status": "Failed"
+        })];
+        // R is uppercase
+        let key = KeyEvent {
+            code: KeyCode::Char('R'),
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        app.handle_key(key);
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::RetryIdea { idea_id } => {
+                assert_eq!(idea_id, "idea-retry");
+            }
+            _ => panic!("Expected RetryIdea action"),
+        }
+    }
+
+    #[test]
+    fn test_approve_merge_on_merge_queue_view() {
+        let mut app = App::new();
+        app.switch_view(View::MergeQueue);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-merge",
+            "status": "MergePending"
+        })];
+        app.handle_key(char_key('y'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::ApproveMerge { idea_id } => {
+                assert_eq!(idea_id, "idea-merge");
+            }
+            _ => panic!("Expected ApproveMerge action"),
+        }
+    }
+
+    #[test]
+    fn test_reject_merge_on_merge_queue_view() {
+        let mut app = App::new();
+        app.switch_view(View::MergeQueue);
+        app.ideas = vec![serde_json::json!({
+            "id": "idea-reject",
+            "status": "MergePending"
+        })];
+        app.handle_key(char_key('n'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::RejectMerge { idea_id } => {
+                assert_eq!(idea_id, "idea-reject");
+            }
+            _ => panic!("Expected RejectMerge action"),
+        }
+    }
+
+    #[test]
+    fn test_toggle_merge_mode_on_merge_queue_view() {
+        let mut app = App::new();
+        app.switch_view(View::MergeQueue);
+        app.handle_key(char_key('m'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(&actions[0], UserAction::ToggleMergeMode));
+    }
+
+    #[test]
+    fn test_merge_keys_only_on_merge_queue_view() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![serde_json::json!({"id": "x"})];
+        app.handle_key(char_key('y'));
+        app.handle_key(char_key('n'));
+        app.handle_key(char_key('m'));
+        // None of these should produce actions on Ideas view
+        assert!(app.drain_actions().is_empty());
+    }
+
+    #[test]
+    fn test_no_action_on_empty_ideas() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        // No ideas loaded
+        app.handle_key(char_key('+'));
+        app.handle_key(char_key('-'));
+        app.handle_key(char_key('d'));
+        assert!(app.drain_actions().is_empty());
+    }
+
+    #[test]
+    fn test_drain_actions_clears_pending() {
+        let mut app = App::new();
+        app.pending_actions.push(UserAction::ToggleMergeMode);
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(app.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn test_input_mode_prevents_quit() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: String::new(),
+            cursor: 0,
+            field_index: 0,
+            fields: vec![],
+        });
+        // 'q' should type into the buffer, not quit
+        app.handle_key(char_key('q'));
+        assert!(!app.should_quit);
+        assert_eq!(app.input_mode.as_ref().unwrap().buffer, "q");
+    }
+
+    #[test]
+    fn test_input_mode_esc_does_not_quit() {
+        let mut app = App::new();
+        app.input_mode = Some(InputState {
+            prompt: "Title: ".to_string(),
+            buffer: String::new(),
+            cursor: 0,
+            field_index: 0,
+            fields: vec![],
+        });
+        // Esc should cancel input mode, not quit
+        app.handle_key(special_key(KeyCode::Esc));
+        assert!(!app.should_quit);
+        assert!(app.input_mode.is_none());
+    }
+
+    #[test]
+    fn test_selected_idea_id_with_scroll() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.ideas = vec![
+            serde_json::json!({"id": "first", "user_priority": 0}),
+            serde_json::json!({"id": "second", "user_priority": 1}),
+            serde_json::json!({"id": "third", "user_priority": 2}),
+        ];
+        // Scroll to second item
+        app.scroll_down();
+        app.handle_key(char_key('+'));
+        let actions = app.drain_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UserAction::SetPriority { idea_id, priority } => {
+                assert_eq!(idea_id, "second");
+                assert_eq!(*priority, 2); // was 1, +1 = 2
+            }
+            _ => panic!("Expected SetPriority for second idea"),
+        }
     }
 }

@@ -158,6 +158,103 @@ impl DaemonClient {
         let resp = self.client.get(&url).send().await?.text().await?;
         Ok(resp)
     }
+
+    /// Set an idea's user priority (-2 to +2, or -99 to delete).
+    pub async fn set_idea_priority(&self, id: &str, priority: i32) -> Result<()> {
+        let url = format!("{}/ideas/{}/priority", self.base_url, id);
+        self.client
+            .post(&url)
+            .json(&serde_json::json!({"priority": priority}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Add a user-submitted idea.
+    pub async fn add_idea(&self, title: &str, description: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/ideas", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({"title": title, "description": description}))
+            .send()
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        Ok(resp)
+    }
+
+    /// Retry a failed idea (re-queues it).
+    pub async fn retry_idea(&self, id: &str) -> Result<()> {
+        let url = format!("{}/ideas/{}/retry", self.base_url, id);
+        self.client.post(&url).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Get steering axes and their weights.
+    pub async fn get_steering(&self) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/steering", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .json::<Vec<serde_json::Value>>()
+            .await?;
+        Ok(resp)
+    }
+
+    /// Set weight for a steering axis.
+    pub async fn set_axis_weight(&self, axis: &str, weight: u32) -> Result<()> {
+        let url = format!("{}/steering", self.base_url);
+        self.client
+            .put(&url)
+            .json(&serde_json::json!({"axis": axis, "weight": weight}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Get current merge mode.
+    pub async fn get_merge_mode(&self) -> Result<String> {
+        let url = format!("{}/merge-mode", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        Ok(resp["mode"].as_str().unwrap_or("Auto").to_string())
+    }
+
+    /// Set merge mode ("auto" or "manual").
+    pub async fn set_merge_mode(&self, mode: &str) -> Result<()> {
+        let url = format!("{}/merge-mode", self.base_url);
+        self.client
+            .put(&url)
+            .json(&serde_json::json!({"mode": mode}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Approve a merge-pending idea.
+    pub async fn approve_merge(&self, id: &str) -> Result<()> {
+        let url = format!("{}/merge-queue/{}/approve", self.base_url, id);
+        self.client.post(&url).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Reject a merge-pending idea.
+    pub async fn reject_merge(&self, id: &str) -> Result<()> {
+        let url = format!("{}/merge-queue/{}/reject", self.base_url, id);
+        self.client.post(&url).send().await?.error_for_status()?;
+        Ok(())
+    }
 }
 
 // ===========================================================================
