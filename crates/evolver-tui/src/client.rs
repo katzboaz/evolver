@@ -102,6 +102,19 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    /// List failure records from the daemon.
+    pub async fn get_failures(&self) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/failures", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .json::<Vec<serde_json::Value>>()
+            .await?;
+        Ok(resp)
+    }
+
     /// Fetch generation history from the daemon.
     ///
     /// The `format` parameter controls output format (e.g. "md", "json").

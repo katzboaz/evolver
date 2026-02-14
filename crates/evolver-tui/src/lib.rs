@@ -94,6 +94,11 @@ async fn run_loop(
                             app.history_text = text;
                         }
                     }
+                    View::Failures => {
+                        if let Ok(failures) = client.get_failures().await {
+                            app.failures = failures;
+                        }
+                    }
                     _ => {}
                 }
             }

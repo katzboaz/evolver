@@ -77,6 +77,8 @@ pub fn router(state: AppState) -> Router {
         .route("/registry/lineage/{id}", get(handle_agent_lineage))
         // History
         .route("/history", get(handle_history))
+        // Failures
+        .route("/failures", get(handle_list_failures))
         // WebSocket
         .route("/ws", get(handle_ws_upgrade))
         .layer(CorsLayer::permissive())
@@ -152,6 +154,14 @@ async fn handle_history(
         [(axum::http::header::CONTENT_TYPE, content_type)],
         report,
     ))
+}
+
+async fn handle_list_failures(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let failures = db.list_failure_records().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(failures))
 }
 
 async fn handle_search_agents(
@@ -504,6 +514,26 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("<h1>Evolution History</h1>"));
+    }
+
+    #[tokio::test]
+    async fn test_get_failures_empty() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/failures")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let failures: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(failures.as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

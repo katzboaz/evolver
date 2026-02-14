@@ -2,91 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use crate::app::App;
-
-/// Mock worker data for display when daemon is not connected
-#[derive(Debug, Clone)]
-struct WorkerInfo {
-    name: String,
-    status: WorkerStatus,
-    progress: u16,
-    strategy: WorkerStrategy,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum WorkerStatus {
-    Active,
-    Idle,
-    Testing,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-enum WorkerStrategy {
-    Explore,
-    Exploit,
-}
-
-impl WorkerStatus {
-    fn color(&self) -> Color {
-        match self {
-            WorkerStatus::Active => Color::Green,
-            WorkerStatus::Idle => Color::Gray,
-            WorkerStatus::Testing => Color::Yellow,
-            WorkerStatus::Failed => Color::Red,
-        }
-    }
-
-    fn symbol(&self) -> &'static str {
-        match self {
-            WorkerStatus::Active => "●",
-            WorkerStatus::Idle => "○",
-            WorkerStatus::Testing => "◐",
-            WorkerStatus::Failed => "✗",
-        }
-    }
-}
-
-/// Generate mock worker data for display
-fn get_mock_workers(active_count: usize) -> Vec<WorkerInfo> {
-    let mut workers = Vec::new();
-    let statuses = [
-        WorkerStatus::Active,
-        WorkerStatus::Testing,
-        WorkerStatus::Active,
-        WorkerStatus::Idle,
-    ];
-    let strategies = [
-        WorkerStrategy::Explore,
-        WorkerStrategy::Exploit,
-        WorkerStrategy::Explore,
-        WorkerStrategy::Explore,
-    ];
-
-    for i in 0..4 {
-        let status = if i < active_count {
-            statuses[i % statuses.len()].clone()
-        } else {
-            WorkerStatus::Idle
-        };
-
-        let progress = if status == WorkerStatus::Idle {
-            0
-        } else {
-            ((i * 23 + 15) % 100) as u16
-        };
-
-        workers.push(WorkerInfo {
-            name: format!("worker-{}", i + 1),
-            status,
-            progress,
-            strategy: strategies[i % strategies.len()].clone(),
-        });
-    }
-    workers
-}
 
 /// Generate mock activity log entries
 fn get_mock_activity() -> Vec<String> {
@@ -193,70 +111,30 @@ fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_run
     f.render_widget(header, area);
 }
 
-/// Render the workers panel showing active worker status with progress bars
+/// Render the workers panel showing active worker count from daemon status
 fn render_workers_panel(f: &mut Frame, area: Rect, active_count: usize) {
-    let workers = get_mock_workers(active_count);
+    let text = if active_count == 0 {
+        Line::from(Span::styled(
+            " No active workers",
+            Style::default().fg(Color::Gray),
+        ))
+    } else {
+        let color = Color::Green;
+        Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(color)),
+            Span::styled(
+                format!("{} active worker{}", active_count, if active_count == 1 { "" } else { "s" }),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    };
 
-    // Create a layout for each worker (one row per worker)
-    let worker_height = 3; // Each worker takes 3 lines
-    let max_workers = ((area.height.saturating_sub(2)) / worker_height).min(4);
-
-    let mut constraints = vec![];
-    for _ in 0..max_workers {
-        constraints.push(Constraint::Length(worker_height));
-    }
-    if constraints.is_empty() {
-        constraints.push(Constraint::Min(0));
-    }
-
-    let worker_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(Block::default()
+    let panel = Paragraph::new(text).block(
+        Block::default()
             .borders(Borders::ALL)
-            .title(" Active Workers ")
-            .inner(area));
-
-    // Render each worker
-    for (i, worker) in workers.iter().take(max_workers as usize).enumerate() {
-        let strategy_tag = match worker.strategy {
-            WorkerStrategy::Explore => Span::styled("[EXPLORE]", Style::default().fg(Color::Blue)),
-            WorkerStrategy::Exploit => Span::styled("[EXPLOIT]", Style::default().fg(Color::Green)),
-        };
-
-        let status_symbol = Span::styled(
-            worker.status.symbol(),
-            Style::default().fg(worker.status.color()),
-        );
-
-        let worker_name = Span::styled(
-            format!(" {}", worker.name),
-            Style::default().fg(Color::White),
-        );
-
-        let label_line = Line::from(vec![status_symbol, worker_name, Span::raw(" "), strategy_tag]);
-
-        let gauge = Gauge::default()
-            .block(Block::default())
-            .gauge_style(Style::default().fg(worker.status.color()))
-            .ratio(worker.progress as f64 / 100.0)
-            .label(format!("{}%", worker.progress));
-
-        // Create a mini-layout for this worker
-        let inner_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(worker_chunks[i]);
-
-        f.render_widget(Paragraph::new(label_line), inner_chunks[0]);
-        f.render_widget(gauge, inner_chunks[1]);
-    }
-
-    // Render the outer block
-    let outer_block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Active Workers ");
-    f.render_widget(outer_block, area);
+            .title(" Active Workers "),
+    );
+    f.render_widget(panel, area);
 }
 
 /// Render the statistics panel showing current generation and all-time stats
@@ -452,35 +330,6 @@ mod tests {
                 render(f, &app);
             })
             .unwrap();
-    }
-
-    #[test]
-    fn test_worker_status_colors() {
-        assert_eq!(WorkerStatus::Active.color(), Color::Green);
-        assert_eq!(WorkerStatus::Idle.color(), Color::Gray);
-        assert_eq!(WorkerStatus::Testing.color(), Color::Yellow);
-        assert_eq!(WorkerStatus::Failed.color(), Color::Red);
-    }
-
-    #[test]
-    fn test_worker_status_symbols() {
-        assert_eq!(WorkerStatus::Active.symbol(), "●");
-        assert_eq!(WorkerStatus::Idle.symbol(), "○");
-        assert_eq!(WorkerStatus::Testing.symbol(), "◐");
-        assert_eq!(WorkerStatus::Failed.symbol(), "✗");
-    }
-
-    #[test]
-    fn test_get_mock_workers_count() {
-        let workers = get_mock_workers(2);
-        assert_eq!(workers.len(), 4);
-    }
-
-    #[test]
-    fn test_get_mock_workers_active_count() {
-        let workers = get_mock_workers(3);
-        let active_count = workers.iter().filter(|w| w.status != WorkerStatus::Idle).count();
-        assert_eq!(active_count, 3);
     }
 
     #[test]

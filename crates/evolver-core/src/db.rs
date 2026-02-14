@@ -277,7 +277,7 @@ impl ProjectDb {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct FailureRecord {
     pub idea_id: String,
     pub reason: String,

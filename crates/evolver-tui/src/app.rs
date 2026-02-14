@@ -45,6 +45,8 @@ pub struct App {
     pub agents: Vec<serde_json::Value>,
     /// History text fetched from the daemon.
     pub history_text: String,
+    /// Failure records fetched from the daemon.
+    pub failures: Vec<serde_json::Value>,
 }
 
 impl App {
@@ -61,6 +63,7 @@ impl App {
             ideas: Vec::new(),
             agents: Vec::new(),
             history_text: String::new(),
+            failures: Vec::new(),
         }
     }
 
@@ -114,15 +117,25 @@ impl App {
     }
 
     /// Execute the current command and clear command mode.
-    pub fn execute_command(&mut self) {
-        // Parse and execute command_input
-        // For now, just store the command (actual execution is future work)
-        let _cmd = self.command_input.trim();
-        // TODO: Parse :merge, :focus, :invoke commands
+    ///
+    /// Returns an optional `AppCommand` to dispatch to the daemon.
+    pub fn execute_command(&mut self) -> Option<AppCommand> {
+        let cmd = self.command_input.trim().to_string();
 
         // Clear command mode
         self.command_mode = false;
         self.command_input.clear();
+
+        match cmd.as_str() {
+            "run" | "r" => Some(AppCommand::Run),
+            "stop" | "s" => Some(AppCommand::Stop),
+            "pause" | "p" => Some(AppCommand::Pause),
+            "q" | "quit" => {
+                self.should_quit = true;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Handle a key event, returning an optional command to dispatch to the daemon.
@@ -159,7 +172,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     // Execute command
-                    self.execute_command();
+                    return self.execute_command();
                 }
                 KeyCode::Backspace => {
                     // Remove last character
@@ -595,9 +608,93 @@ mod tests {
         app.command_mode = true;
         app.command_input = "merge".to_string();
 
-        app.handle_key(special_key(KeyCode::Enter));
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
         assert!(!app.command_mode);
         assert!(app.command_input.is_empty());
+        assert_eq!(cmd, None); // "merge" is not a recognized command
+    }
+
+    #[test]
+    fn test_colon_run_command() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "run".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert!(!app.command_mode);
+        assert_eq!(cmd, Some(AppCommand::Run));
+    }
+
+    #[test]
+    fn test_colon_r_shorthand() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "r".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AppCommand::Run));
+    }
+
+    #[test]
+    fn test_colon_stop_command() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "stop".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AppCommand::Stop));
+    }
+
+    #[test]
+    fn test_colon_s_shorthand() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "s".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AppCommand::Stop));
+    }
+
+    #[test]
+    fn test_colon_pause_command() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "pause".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AppCommand::Pause));
+    }
+
+    #[test]
+    fn test_colon_p_shorthand() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "p".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AppCommand::Pause));
+    }
+
+    #[test]
+    fn test_colon_quit_command() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "quit".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, None);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_colon_q_shorthand() {
+        let mut app = App::new();
+        app.command_mode = true;
+        app.command_input = "q".to_string();
+
+        let cmd = app.handle_key(special_key(KeyCode::Enter));
+        assert_eq!(cmd, None);
+        assert!(app.should_quit);
     }
 
     #[test]
@@ -676,6 +773,7 @@ mod tests {
         assert!(app.ideas.is_empty());
         assert!(app.agents.is_empty());
         assert!(app.history_text.is_empty());
+        assert!(app.failures.is_empty());
     }
 
     // ===========================================================================

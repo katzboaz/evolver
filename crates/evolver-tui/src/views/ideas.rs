@@ -39,6 +39,7 @@ impl IdeaStatus {
         }
     }
 
+    #[allow(dead_code)]
     fn color(&self) -> Color {
         match self {
             IdeaStatus::Proposed => Color::Yellow,
@@ -69,6 +70,7 @@ impl IdeaType {
         }
     }
 
+    #[allow(dead_code)]
     fn color(&self) -> Color {
         match self {
             IdeaType::Feature => Color::Blue,
@@ -234,10 +236,13 @@ pub fn render(f: &mut Frame, app: &App) {
             .iter()
             .enumerate()
             .map(|(idx, val)| {
-                let id = val.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                 let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("untitled");
                 let score = val.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+                // Show short prefix of UUID for display
+                let id_short = if id.len() > 8 { &id[..8] } else { id };
 
                 let title_display = if title.len() > 40 {
                     format!("{}...", &title[..37])
@@ -245,7 +250,7 @@ pub fn render(f: &mut Frame, app: &App) {
                     title.to_string()
                 };
 
-                let line = format!("{:3} | {:12} | {:.1} | {}", id, status, score, title_display);
+                let line = format!("{} | {:12} | {:.1} | {}", id_short, status, score, title_display);
 
                 let style = if idx == selected_idx {
                     Style::default()
@@ -538,13 +543,13 @@ mod tests {
         let mut app = App::new();
         app.ideas = vec![
             serde_json::json!({
-                "id": 1,
+                "id": "550e8400-e29b-41d4-a716-446655440000",
                 "title": "Test idea from daemon",
                 "status": "proposed",
                 "score": 7.5
             }),
             serde_json::json!({
-                "id": 2,
+                "id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
                 "title": "Another idea",
                 "status": "implemented",
                 "score": 9.0
