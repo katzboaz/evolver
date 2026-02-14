@@ -101,6 +101,15 @@ impl DaemonClient {
             .await?;
         Ok(resp)
     }
+
+    /// Fetch generation history from the daemon.
+    ///
+    /// The `format` parameter controls output format (e.g. "md", "json").
+    pub async fn get_history(&self, format: &str) -> Result<String> {
+        let url = format!("{}/history?format={}", self.base_url, format);
+        let resp = self.client.get(&url).send().await?.text().await?;
+        Ok(resp)
+    }
 }
 
 // ===========================================================================
@@ -127,5 +136,15 @@ mod tests {
     fn test_daemon_client_custom_url() {
         let client = DaemonClient::new("http://my-daemon:8080/api");
         assert_eq!(client.base_url(), "http://my-daemon:8080/api");
+    }
+
+    #[test]
+    fn test_daemon_client_methods_exist() {
+        // Verify that all public async methods compile and the client can be created.
+        let client = DaemonClient::new("http://127.0.0.1:3742");
+        assert_eq!(client.base_url(), "http://127.0.0.1:3742");
+        // The async methods (get_status, send_run, send_stop, send_pause,
+        // send_resume, list_ideas, list_agents, get_history) are verified
+        // at compile time by their existence.
     }
 }

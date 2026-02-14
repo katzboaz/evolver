@@ -1,7 +1,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, Wrap};
 
 use crate::app::App;
 
@@ -80,8 +80,54 @@ const GENERATION_HISTORY: &[GenerationRecord] = &[
     },
 ];
 
+/// Render real history text from the daemon in a simple scrollable view.
+fn render_real_history(f: &mut Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Header
+            Constraint::Min(0),    // Content
+            Constraint::Length(3), // Footer
+        ])
+        .split(f.area());
+
+    let header = Paragraph::new(" Generation History (live)")
+        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" History "),
+        );
+    f.render_widget(header, chunks[0]);
+
+    let content = Paragraph::new(app.history_text.as_str())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" History Report "),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll_offset as u16, 0));
+    f.render_widget(content, chunks[1]);
+
+    let footer = Paragraph::new(" j/k: scroll | 1-8: switch view | q: quit ")
+        .style(Style::default().fg(Color::DarkGray))
+        .block(Block::default().borders(Borders::ALL));
+    f.render_widget(footer, chunks[2]);
+}
+
 /// Render the generation history view into the given frame.
-pub fn render(f: &mut Frame, _app: &App) {
+///
+/// If `app.history_text` is non-empty, renders the real history text from the daemon.
+/// Otherwise, falls back to mock data for demonstration.
+pub fn render(f: &mut Frame, app: &App) {
+    let use_real = !app.history_text.is_empty();
+
+    if use_real {
+        render_real_history(f, app);
+        return;
+    }
+
     let total_generations = GENERATION_HISTORY.len();
 
     // Main layout: header, table, sparkline panel, footer
@@ -292,6 +338,36 @@ mod tests {
         });
 
         // Should render without panic even with status data
+        terminal
+            .draw(|f| {
+                render(f, &app);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_render_with_real_history_text() {
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut app = App::new();
+        app.history_text = "# Generation History\n\nGen 1: 12 successes, 8 failures\nGen 2: 15 successes, 5 failures\n".to_string();
+
+        terminal
+            .draw(|f| {
+                render(f, &app);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_render_empty_history_falls_back_to_mock() {
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let app = App::new();
+        assert!(app.history_text.is_empty());
+
         terminal
             .draw(|f| {
                 render(f, &app);

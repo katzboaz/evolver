@@ -15,6 +15,14 @@ pub enum View {
     MergeQueue,
 }
 
+/// Commands that can be dispatched to the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppCommand {
+    Run,
+    Pause,
+    Stop,
+}
+
 /// Main application state for the TUI.
 pub struct App {
     /// Currently active view.
@@ -31,6 +39,12 @@ pub struct App {
     pub help_visible: bool,
     /// Scroll offset for scrollable views.
     pub scroll_offset: usize,
+    /// Ideas fetched from the daemon.
+    pub ideas: Vec<serde_json::Value>,
+    /// Agents fetched from the daemon registry.
+    pub agents: Vec<serde_json::Value>,
+    /// History text fetched from the daemon.
+    pub history_text: String,
 }
 
 impl App {
@@ -44,6 +58,9 @@ impl App {
             command_input: String::new(),
             help_visible: false,
             scroll_offset: 0,
+            ideas: Vec::new(),
+            agents: Vec::new(),
+            history_text: String::new(),
         }
     }
 
@@ -108,7 +125,7 @@ impl App {
         self.command_input.clear();
     }
 
-    /// Handle a key event.
+    /// Handle a key event, returning an optional command to dispatch to the daemon.
     ///
     /// Key bindings:
     /// - `q` / `Esc` : quit (or cancel command mode)
@@ -128,10 +145,10 @@ impl App {
     /// - `G`         : jump to bottom
     /// - `?`         : toggle help
     /// - `:`         : enter command mode
-    /// - `r`         : (placeholder) send Run command
-    /// - `p`         : (placeholder) send Pause command
-    /// - `s`         : (placeholder) send Stop command
-    pub fn handle_key(&mut self, key: KeyEvent) {
+    /// - `r`         : send Run command
+    /// - `p`         : send Pause command
+    /// - `s`         : send Stop command
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppCommand> {
         // Command mode has different key handling
         if self.command_mode {
             match key.code {
@@ -154,7 +171,7 @@ impl App {
                 }
                 _ => {}
             }
-            return;
+            return None;
         }
 
         // Normal mode key handling
@@ -203,13 +220,12 @@ impl App {
                 self.command_mode = true;
                 self.command_input.clear();
             }
-            // r/p/s are command keys; actual daemon communication will be
-            // wired up in a subsequent task.
-            KeyCode::Char('r') | KeyCode::Char('p') | KeyCode::Char('s') => {
-                // TODO: dispatch command to DaemonClient
-            }
+            KeyCode::Char('r') => return Some(AppCommand::Run),
+            KeyCode::Char('p') => return Some(AppCommand::Pause),
+            KeyCode::Char('s') => return Some(AppCommand::Stop),
             _ => {}
         }
+        None
     }
 }
 
@@ -657,5 +673,62 @@ mod tests {
         assert!(app.command_input.is_empty());
         assert!(!app.help_visible);
         assert_eq!(app.scroll_offset, 0);
+        assert!(app.ideas.is_empty());
+        assert!(app.agents.is_empty());
+        assert!(app.history_text.is_empty());
+    }
+
+    // ===========================================================================
+    // Tests for AppCommand dispatch
+    // ===========================================================================
+
+    #[test]
+    fn test_r_key_returns_run_command() {
+        let mut app = App::new();
+        let cmd = app.handle_key(char_key('r'));
+        assert_eq!(cmd, Some(AppCommand::Run));
+    }
+
+    #[test]
+    fn test_p_key_returns_pause_command() {
+        let mut app = App::new();
+        let cmd = app.handle_key(char_key('p'));
+        assert_eq!(cmd, Some(AppCommand::Pause));
+    }
+
+    #[test]
+    fn test_s_key_returns_stop_command() {
+        let mut app = App::new();
+        let cmd = app.handle_key(char_key('s'));
+        assert_eq!(cmd, Some(AppCommand::Stop));
+    }
+
+    #[test]
+    fn test_other_keys_return_none() {
+        let mut app = App::new();
+        assert_eq!(app.handle_key(char_key('j')), None);
+        assert_eq!(app.handle_key(char_key('k')), None);
+        assert_eq!(app.handle_key(char_key('1')), None);
+        assert_eq!(app.handle_key(tab_key()), None);
+        assert_eq!(app.handle_key(char_key('?')), None);
+    }
+
+    #[test]
+    fn test_command_mode_keys_return_none() {
+        let mut app = App::new();
+        app.command_mode = true;
+        // r/p/s in command mode should buffer input, not dispatch
+        assert_eq!(app.handle_key(char_key('r')), None);
+        assert_eq!(app.command_input, "r");
+        assert_eq!(app.handle_key(char_key('p')), None);
+        assert_eq!(app.command_input, "rp");
+    }
+
+    #[test]
+    fn test_quit_key_returns_none() {
+        let mut app = App::new();
+        let cmd = app.handle_key(char_key('q'));
+        assert_eq!(cmd, None);
+        assert!(app.should_quit);
     }
 }

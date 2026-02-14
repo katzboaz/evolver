@@ -124,9 +124,13 @@ fn calculate_depth(agent_id: usize, agents: &[Agent]) -> usize {
 }
 
 /// Render the agent registry view into the given frame.
-pub fn render(f: &mut Frame, _app: &App) {
-    let agents = get_mock_agents();
-    let total_agents = agents.len();
+///
+/// If `app.agents` is non-empty, renders real data from the daemon.
+/// Otherwise, falls back to mock data for demonstration.
+pub fn render(f: &mut Frame, app: &App) {
+    let use_real = !app.agents.is_empty();
+    let mock_agents = if use_real { Vec::new() } else { get_mock_agents() };
+    let total_agents = if use_real { app.agents.len() } else { mock_agents.len() };
 
     // Main layout: header, content (split left/right), footer
     let main_chunks = Layout::default()
@@ -139,9 +143,10 @@ pub fn render(f: &mut Frame, _app: &App) {
         .split(f.area());
 
     // Header
+    let source = if use_real { "live" } else { "mock" };
     let header_text = format!(
-        " Agent Registry | Total Agents: {} | Search: [Not implemented]",
-        total_agents
+        " Agent Registry ({}) | Total Agents: {} | Search: [Not implemented]",
+        source, total_agents
     );
     let header = Paragraph::new(header_text)
         .style(Style::default().fg(Color::Cyan))
@@ -161,97 +166,152 @@ pub fn render(f: &mut Frame, _app: &App) {
         ])
         .split(main_chunks[1]);
 
-    // Left panel: Agent tree
-    let mut agent_items: Vec<ListItem> = Vec::new();
+    if use_real {
+        // Render real agent data from daemon
+        let mut agent_items: Vec<ListItem> = Vec::new();
 
-    for (idx, agent) in agents.iter().enumerate() {
-        let depth = calculate_depth(idx, &agents);
-        let indent = "  ".repeat(depth);
+        for val in app.agents.iter() {
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let role = val.get("role").and_then(|v| v.as_str()).unwrap_or("?");
+            let generation = val.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+            let success_rate = val.get("success_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-        // Format: indent + name | role | gen | success_rate
-        let line_text = format!(
-            "{}{} | {} | Gen {} | {:.1}%",
-            indent,
-            agent.name,
-            agent.role,
-            agent.generation,
-            agent.success_rate * 100.0
-        );
+            let line_text = format!(
+                "{} | {} | Gen {} | {:.1}%",
+                name, role, generation, success_rate * 100.0
+            );
 
-        let style = Style::default()
-            .fg(agent.performance_color())
-            .add_modifier(Modifier::BOLD);
+            let color = if success_rate >= 0.8 {
+                Color::Green
+            } else if success_rate >= 0.5 {
+                Color::Yellow
+            } else {
+                Color::Red
+            };
 
-        agent_items.push(ListItem::new(line_text).style(style));
+            let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+            agent_items.push(ListItem::new(line_text).style(style));
+        }
+
+        let agent_list = List::new(agent_items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Agent Tree (genealogy) "),
+            )
+            .style(Style::default().fg(Color::White));
+
+        f.render_widget(agent_list, content_chunks[0]);
+
+        // Detail panel for real data
+        let detail_text = if let Some(val) = app.agents.first() {
+            serde_json::to_string_pretty(val).unwrap_or_else(|_| "Error formatting agent".to_string())
+        } else {
+            "No agents available".to_string()
+        };
+
+        let detail_panel = Paragraph::new(detail_text)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Agent Details "),
+            )
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: true });
+
+        f.render_widget(detail_panel, content_chunks[1]);
+    } else {
+        // Render mock agent data (original behavior)
+        let mut agent_items: Vec<ListItem> = Vec::new();
+
+        for (idx, agent) in mock_agents.iter().enumerate() {
+            let depth = calculate_depth(idx, &mock_agents);
+            let indent = "  ".repeat(depth);
+
+            let line_text = format!(
+                "{}{} | {} | Gen {} | {:.1}%",
+                indent,
+                agent.name,
+                agent.role,
+                agent.generation,
+                agent.success_rate * 100.0
+            );
+
+            let style = Style::default()
+                .fg(agent.performance_color())
+                .add_modifier(Modifier::BOLD);
+
+            agent_items.push(ListItem::new(line_text).style(style));
+        }
+
+        let agent_list = List::new(agent_items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Agent Tree (genealogy) "),
+            )
+            .style(Style::default().fg(Color::White));
+
+        f.render_widget(agent_list, content_chunks[0]);
+
+        // Right panel: Detail panel (showing first agent as selected)
+        let selected_agent = &mock_agents[0];
+
+        let detail_text = vec![
+            Line::from(vec![
+                Span::styled("Name: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(&selected_agent.name),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Role: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(&selected_agent.role),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("System Prompt: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(Span::raw(&selected_agent.system_prompt_summary)),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Tools: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(selected_agent.tools.join(", ")),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Specialization: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(Span::raw(&selected_agent.specialization)),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Stats: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(format!("  Successes: {}", selected_agent.successes)),
+            Line::from(format!("  Failures: {}", selected_agent.failures)),
+            Line::from(format!("  Success Rate: {:.1}%", selected_agent.success_rate * 100.0)),
+            Line::from(format!("  Avg Cost: ${:.2}", selected_agent.avg_cost)),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Mutation History: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            ]),
+        ];
+
+        let mut all_detail_lines = detail_text;
+        for mutation in &selected_agent.mutation_history {
+            all_detail_lines.push(Line::from(format!("  • {}", mutation)));
+        }
+
+        let detail_panel = Paragraph::new(all_detail_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Agent Details "),
+            )
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: true });
+
+        f.render_widget(detail_panel, content_chunks[1]);
     }
-
-    let agent_list = List::new(agent_items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Agent Tree (genealogy) "),
-        )
-        .style(Style::default().fg(Color::White));
-
-    f.render_widget(agent_list, content_chunks[0]);
-
-    // Right panel: Detail panel (showing first agent as selected)
-    let selected_agent = &agents[0];
-
-    let detail_text = vec![
-        Line::from(vec![
-            Span::styled("Name: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(&selected_agent.name),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Role: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(&selected_agent.role),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("System Prompt: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(Span::raw(&selected_agent.system_prompt_summary)),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Tools: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(selected_agent.tools.join(", ")),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Specialization: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(Span::raw(&selected_agent.specialization)),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Stats: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(format!("  Successes: {}", selected_agent.successes)),
-        Line::from(format!("  Failures: {}", selected_agent.failures)),
-        Line::from(format!("  Success Rate: {:.1}%", selected_agent.success_rate * 100.0)),
-        Line::from(format!("  Avg Cost: ${:.2}", selected_agent.avg_cost)),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Mutation History: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        ]),
-    ];
-
-    let mut all_detail_lines = detail_text;
-    for mutation in &selected_agent.mutation_history {
-        all_detail_lines.push(Line::from(format!("  • {}", mutation)));
-    }
-
-    let detail_panel = Paragraph::new(all_detail_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Agent Details "),
-        )
-        .style(Style::default().fg(Color::White))
-        .wrap(Wrap { trim: true });
-
-    f.render_widget(detail_panel, content_chunks[1]);
 
     // Footer
     let footer = Paragraph::new(
@@ -364,5 +424,29 @@ mod tests {
                 assert!(agents[parent_id].generation < agent.generation);
             }
         }
+    }
+
+    #[test]
+    fn test_render_with_real_agents_data() {
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        let mut app = App::new();
+        app.agents = vec![
+            serde_json::json!({
+                "name": "test-agent-1",
+                "role": "Backend Engineer",
+                "generation": 1,
+                "success_rate": 0.85
+            }),
+            serde_json::json!({
+                "name": "test-agent-2",
+                "role": "QA Engineer",
+                "generation": 2,
+                "success_rate": 0.42
+            }),
+        ];
+
+        terminal.draw(|f| render(f, &app)).unwrap();
     }
 }

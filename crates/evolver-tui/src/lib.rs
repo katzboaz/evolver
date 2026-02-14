@@ -13,7 +13,7 @@ use crossterm::{
 use ratatui::prelude::CrosstermBackend;
 use ratatui::Terminal;
 
-use app::{App, View};
+use app::{App, AppCommand, View};
 use client::DaemonClient;
 
 /// Run the TUI application against the given daemon URL.
@@ -72,9 +72,29 @@ async fn run_loop(
         // Use tokio::select to handle both terminal events and daemon polling
         tokio::select! {
             _ = poll_interval.tick() => {
-                // Poll daemon status
+                // Poll daemon status (always)
                 if let Ok(status) = client.get_status().await {
                     app.status = Some(status);
+                }
+
+                // Fetch view-specific data based on current view
+                match app.current_view {
+                    View::Ideas => {
+                        if let Ok(ideas) = client.list_ideas().await {
+                            app.ideas = ideas;
+                        }
+                    }
+                    View::Registry => {
+                        if let Ok(agents) = client.list_agents().await {
+                            app.agents = agents;
+                        }
+                    }
+                    View::History => {
+                        if let Ok(text) = client.get_history("md").await {
+                            app.history_text = text;
+                        }
+                    }
+                    _ => {}
                 }
             }
             ready = tokio::task::spawn_blocking(|| {
@@ -82,7 +102,13 @@ async fn run_loop(
             }) => {
                 if ready.unwrap_or(false) {
                     if let Event::Key(key) = event::read()? {
-                        app.handle_key(key);
+                        if let Some(cmd) = app.handle_key(key) {
+                            match cmd {
+                                AppCommand::Run => { let _ = client.send_run().await; }
+                                AppCommand::Pause => { let _ = client.send_pause().await; }
+                                AppCommand::Stop => { let _ = client.send_stop().await; }
+                            }
+                        }
                     }
                 }
             }

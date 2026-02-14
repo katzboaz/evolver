@@ -182,9 +182,14 @@ fn create_mock_ideas() -> Vec<Idea> {
 }
 
 /// Render the Ideas Browser view into the given frame.
-pub fn render(f: &mut Frame, _app: &App) {
-    // Get mock data
-    let ideas = create_mock_ideas();
+///
+/// If `app.ideas` is non-empty, renders real data from the daemon.
+/// Otherwise, falls back to mock data for demonstration.
+pub fn render(f: &mut Frame, app: &App) {
+    // Use real data if available, otherwise fall back to mock
+    let use_real = !app.ideas.is_empty();
+    let mock_ideas = if use_real { Vec::new() } else { create_mock_ideas() };
+    let idea_count = if use_real { app.ideas.len() } else { mock_ideas.len() };
     let selected_idx = 0; // First idea is selected by default
 
     // Main layout: vertical split for header, body, footer
@@ -199,7 +204,8 @@ pub fn render(f: &mut Frame, _app: &App) {
         .split(f.area());
 
     // Header
-    let header_text = format!(" Ideas Browser | Total: {} | Filters: status=all type=all pool=all generation=all", ideas.len());
+    let source = if use_real { "live" } else { "mock" };
+    let header_text = format!(" Ideas Browser ({}) | Total: {} | Filters: status=all type=all pool=all generation=all", source, idea_count);
     let header = Paragraph::new(header_text)
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title(" Ideas "));
@@ -221,91 +227,148 @@ pub fn render(f: &mut Frame, _app: &App) {
         ])
         .split(main_chunks[2]);
 
-    // Ideas list
-    let list_items: Vec<ListItem> = ideas
-        .iter()
-        .enumerate()
-        .map(|(idx, idea)| {
-            // Truncate title to fit (approximate 50 chars for 60% width)
-            let title_display = if idea.title.len() > 40 {
-                format!("{}...", &idea.title[..37])
-            } else {
-                idea.title.clone()
-            };
+    if use_real {
+        // Render ideas from daemon JSON values
+        let list_items: Vec<ListItem> = app
+            .ideas
+            .iter()
+            .enumerate()
+            .map(|(idx, val)| {
+                let id = val.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("untitled");
+                let score = val.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-            let line = format!(
-                "{:3} | {:12} | {:11} | {:.1} | {}",
-                idea.id,
-                idea.status.as_str(),
-                idea.idea_type.as_str(),
-                idea.score,
-                title_display
-            );
+                let title_display = if title.len() > 40 {
+                    format!("{}...", &title[..37])
+                } else {
+                    title.to_string()
+                };
 
-            let style = if idx == selected_idx {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
+                let line = format!("{:3} | {:12} | {:.1} | {}", id, status, score, title_display);
 
-            ListItem::new(line).style(style)
-        })
-        .collect();
+                let style = if idx == selected_idx {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
 
-    let ideas_list = List::new(list_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Ideas List ")
-            .style(Style::default()),
-    );
-    f.render_widget(ideas_list, body_chunks[0]);
+                ListItem::new(line).style(style)
+            })
+            .collect();
 
-    // Detail panel
-    let selected_idea = &ideas[selected_idx];
-    let detail_text = format!(
-        "ID: {}\n\
-        Title: {}\n\
-        \n\
-        Description:\n\
-        {}\n\
-        \n\
-        Status: {}\n\
-        Type: {}\n\
-        Complexity: {}\n\
-        Score: {:.1}\n\
-        Pool: {}\n\
-        Generation: {}\n\
-        Assigned: {}\n\
-        \n\
-        Outcome:\n\
-        {}",
-        selected_idea.id,
-        selected_idea.title,
-        selected_idea.description,
-        selected_idea.status.as_str(),
-        selected_idea.idea_type.as_str(),
-        selected_idea.complexity.as_str(),
-        selected_idea.score,
-        selected_idea.pool,
-        selected_idea.generation,
-        selected_idea
-            .assigned_agent
-            .as_deref()
-            .unwrap_or("unassigned"),
-        selected_idea.outcome.as_deref().unwrap_or("n/a")
-    );
-
-    let detail_panel = Paragraph::new(detail_text)
-        .style(Style::default())
-        .block(
+        let ideas_list = List::new(list_items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Detail Panel "),
+                .title(" Ideas List ")
+                .style(Style::default()),
         );
-    f.render_widget(detail_panel, body_chunks[1]);
+        f.render_widget(ideas_list, body_chunks[0]);
+
+        // Detail panel for real data
+        let detail_text = if let Some(val) = app.ideas.first() {
+            let pretty = serde_json::to_string_pretty(val).unwrap_or_default();
+            pretty
+        } else {
+            "No ideas available".to_string()
+        };
+
+        let detail_panel = Paragraph::new(detail_text)
+            .style(Style::default())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Detail Panel "),
+            );
+        f.render_widget(detail_panel, body_chunks[1]);
+    } else {
+        // Render mock ideas (original behavior)
+        let list_items: Vec<ListItem> = mock_ideas
+            .iter()
+            .enumerate()
+            .map(|(idx, idea)| {
+                let title_display = if idea.title.len() > 40 {
+                    format!("{}...", &idea.title[..37])
+                } else {
+                    idea.title.clone()
+                };
+
+                let line = format!(
+                    "{:3} | {:12} | {:11} | {:.1} | {}",
+                    idea.id,
+                    idea.status.as_str(),
+                    idea.idea_type.as_str(),
+                    idea.score,
+                    title_display
+                );
+
+                let style = if idx == selected_idx {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let ideas_list = List::new(list_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Ideas List ")
+                .style(Style::default()),
+        );
+        f.render_widget(ideas_list, body_chunks[0]);
+
+        let selected_idea = &mock_ideas[selected_idx];
+        let detail_text = format!(
+            "ID: {}\n\
+            Title: {}\n\
+            \n\
+            Description:\n\
+            {}\n\
+            \n\
+            Status: {}\n\
+            Type: {}\n\
+            Complexity: {}\n\
+            Score: {:.1}\n\
+            Pool: {}\n\
+            Generation: {}\n\
+            Assigned: {}\n\
+            \n\
+            Outcome:\n\
+            {}",
+            selected_idea.id,
+            selected_idea.title,
+            selected_idea.description,
+            selected_idea.status.as_str(),
+            selected_idea.idea_type.as_str(),
+            selected_idea.complexity.as_str(),
+            selected_idea.score,
+            selected_idea.pool,
+            selected_idea.generation,
+            selected_idea
+                .assigned_agent
+                .as_deref()
+                .unwrap_or("unassigned"),
+            selected_idea.outcome.as_deref().unwrap_or("n/a")
+        );
+
+        let detail_panel = Paragraph::new(detail_text)
+            .style(Style::default())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Detail Panel "),
+            );
+        f.render_widget(detail_panel, body_chunks[1]);
+    }
 
     // Footer
     let footer_text = " j/k: scroll | /: filter | Enter: detail | Esc: back ";
@@ -465,5 +528,48 @@ mod tests {
         let idea1 = mock_ideas[0].clone();
         let idea2 = mock_ideas[0].clone();
         assert_eq!(idea1, idea2);
+    }
+
+    #[test]
+    fn test_render_with_real_ideas_data() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut app = App::new();
+        app.ideas = vec![
+            serde_json::json!({
+                "id": 1,
+                "title": "Test idea from daemon",
+                "status": "proposed",
+                "score": 7.5
+            }),
+            serde_json::json!({
+                "id": 2,
+                "title": "Another idea",
+                "status": "implemented",
+                "score": 9.0
+            }),
+        ];
+
+        terminal
+            .draw(|f| {
+                render(f, &app);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_render_with_empty_ideas_falls_back_to_mock() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let app = App::new();
+        assert!(app.ideas.is_empty());
+
+        terminal
+            .draw(|f| {
+                render(f, &app);
+            })
+            .unwrap();
     }
 }
