@@ -656,9 +656,10 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 let git = self.git.clone();
                 let event_tx = self.event_tx.clone();
                 let model = self.config.general.model.clone();
+                let state = self.state.clone();
 
                 let handle = tokio::spawn(async move {
-                    execute_single_idea(client, git, &idea, &model, event_tx).await
+                    execute_single_idea(client, git, &idea, &model, event_tx, state).await
                 });
                 handles.push((idea_id, handle));
             }
@@ -752,13 +753,19 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 config,
                 None,
             ).await {
-                Ok(test_result) => ValidationResult {
-                    idea_id: result.idea_id.clone(),
-                    passed: test_result.passed,
-                    details: test_result.summary,
-                    branch_name: result.branch_name.clone(),
-                    diff: result.diff.clone(),
-                    cost: 0.0,
+                Ok(test_result) => {
+                    let validation_cost = test_result.loop_result
+                        .as_ref()
+                        .map(|lr| lr.token_usage.cost_usd)
+                        .unwrap_or(0.0);
+                    ValidationResult {
+                        idea_id: result.idea_id.clone(),
+                        passed: test_result.passed,
+                        details: test_result.summary,
+                        branch_name: result.branch_name.clone(),
+                        diff: result.diff.clone(),
+                        cost: result.cost + validation_cost,
+                    }
                 },
                 Err(e) => ValidationResult {
                     idea_id: result.idea_id.clone(),
@@ -766,7 +773,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                     details: format!("Test runner error: {}", e),
                     branch_name: result.branch_name.clone(),
                     diff: result.diff.clone(),
-                    cost: 0.0,
+                    cost: result.cost,
                 },
             };
 
@@ -826,11 +833,18 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
         for result in results {
             let evaluation = if result.passed {
+                // Use the actual code diff for evaluation; fall back to
+                // the test summary if no diff is available.
+                let diff_text = if result.diff.is_empty() {
+                    &result.details
+                } else {
+                    &result.diff
+                };
                 match run_simulated_user(
                     self.client.clone(),
                     &persona,
                     self.git.project_path(),
-                    &result.details,
+                    diff_text,
                     budget.clone(),
                 ).await {
                     Ok(output) => EvaluationResult {
@@ -1050,6 +1064,7 @@ async fn execute_single_idea<C: ApiClient + Clone>(
     idea: &Idea,
     model: &str,
     event_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
+    state: Arc<RwLock<DaemonState>>,
 ) -> Result<WorkerResult, anyhow::Error> {
     let id_str = idea.id.to_string();
     let short_id = &id_str[..8.min(id_str.len())];
@@ -1059,13 +1074,20 @@ async fn execute_single_idea<C: ApiClient + Clone>(
     let worktree_path = git.create_worktree_branch(&branch_name)?;
 
     // Emit worker started
-    let _ = event_tx.send(DaemonEvent::WorkerStarted(ActiveWorker {
+    let worker = ActiveWorker {
         idea_id: idea.id.to_string(),
         title: idea.title.clone(),
         progress: 0.0,
         pool: format!("{:?}", idea.pool),
         started_at: chrono::Utc::now(),
-    }));
+    };
+    let _ = event_tx.send(DaemonEvent::WorkerStarted(worker.clone()));
+
+    // Track active worker in daemon state
+    {
+        let mut st = state.write().await;
+        st.active_workers.push(worker);
+    }
 
     // Build sandboxed tools
     let tools: Vec<Box<dyn Tool>> = vec![
@@ -1123,6 +1145,12 @@ async fn execute_single_idea<C: ApiClient + Clone>(
 
     let success = !diff.is_empty() && !loop_result.terminated_early;
     let cost = loop_result.token_usage.cost_usd;
+
+    // Remove worker from active workers in daemon state
+    {
+        let mut st = state.write().await;
+        st.active_workers.retain(|w| w.idea_id != idea.id.to_string());
+    }
 
     let _ = event_tx.send(DaemonEvent::WorkerCompleted {
         idea_id: idea.id.clone(),
