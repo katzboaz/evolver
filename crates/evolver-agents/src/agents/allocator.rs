@@ -170,6 +170,12 @@ impl AllocationController {
         agent_contexts: &[AgentContext],
         recent_stats: &[GenerationStats],
     ) -> AllocationResult {
+        // Filter out user-deleted ideas (priority <= -10)
+        let ideas: Vec<Idea> = ideas
+            .into_iter()
+            .filter(|i| i.user_priority > -10)
+            .collect();
+
         if ideas.is_empty() {
             return AllocationResult {
                 selected: vec![],
@@ -273,6 +279,11 @@ impl AllocationController {
 
     /// Compute a priority score for an idea within its pool.
     fn priority_score(&self, idea: &Idea, pool: &Pool) -> f32 {
+        // Deleted ideas (priority <= -10) get score 0
+        if idea.user_priority <= -10 {
+            return 0.0;
+        }
+
         let mut score: f32 = 0.5;
 
         match idea.complexity {
@@ -296,7 +307,10 @@ impl AllocationController {
             score += 0.1;
         }
 
-        score
+        // Factor in user priority: each +1 adds 0.25, each -1 subtracts 0.25
+        score += idea.user_priority as f32 * 0.25;
+
+        score.clamp(0.0, 1.0)
     }
 }
 
@@ -326,6 +340,8 @@ mod tests {
             generation: 1,
             scores: None,
             created_at: Utc::now(),
+            user_priority: 0,
+            source: "agent".to_string(),
         }
     }
 
@@ -711,5 +727,83 @@ mod tests {
         // Only 2 ideas available, both classify as exploit
         assert_eq!(result.selected.len(), 2);
         assert_eq!(result.exploit_count, 2);
+    }
+
+    #[test]
+    fn test_priority_score_includes_user_priority() {
+        let controller = AllocationController::new(AllocationConfig::default());
+        let agent_id = AgentId::new();
+        let mut idea = make_idea("Test idea", Complexity::Medium, "test", agent_id);
+
+        idea.user_priority = 2;
+        let score_boosted = controller.priority_score(&idea, &Pool::Exploit);
+
+        idea.user_priority = 0;
+        let score_normal = controller.priority_score(&idea, &Pool::Exploit);
+
+        assert!(
+            score_boosted > score_normal,
+            "boosted score ({}) should be greater than normal score ({})",
+            score_boosted,
+            score_normal
+        );
+    }
+
+    #[test]
+    fn test_priority_score_negative_user_priority() {
+        let controller = AllocationController::new(AllocationConfig::default());
+        let agent_id = AgentId::new();
+        let mut idea = make_idea("Test idea", Complexity::Medium, "test", agent_id);
+
+        idea.user_priority = -2;
+        let score_demoted = controller.priority_score(&idea, &Pool::Exploit);
+
+        idea.user_priority = 0;
+        let score_normal = controller.priority_score(&idea, &Pool::Exploit);
+
+        assert!(
+            score_demoted < score_normal,
+            "demoted score ({}) should be less than normal score ({})",
+            score_demoted,
+            score_normal
+        );
+    }
+
+    #[test]
+    fn test_deleted_ideas_get_zero_score() {
+        let controller = AllocationController::new(AllocationConfig::default());
+        let agent_id = AgentId::new();
+        let mut idea = make_idea("Deleted idea", Complexity::Medium, "test", agent_id);
+        idea.user_priority = -99;
+
+        let score = controller.priority_score(&idea, &Pool::Exploit);
+        assert_eq!(score, 0.0, "deleted ideas should have score 0.0");
+    }
+
+    #[test]
+    fn test_deleted_ideas_filtered_from_allocation() {
+        let config = AllocationConfig {
+            max_ideas: 10,
+            ..AllocationConfig::default()
+        };
+        let controller = AllocationController::new(config);
+        let agent_id = AgentId::new();
+
+        let mut idea1 = make_idea("Deleted idea", Complexity::Small, "fix", agent_id);
+        idea1.user_priority = -99;
+
+        let idea2 = make_idea("Normal idea", Complexity::Small, "fix", agent_id);
+
+        let ideas = vec![idea1, idea2];
+        let result = controller.allocate(ideas, &[], &[], &[]);
+
+        // Only 1 idea should remain after filtering
+        assert_eq!(result.selected.len(), 1);
+        for selected in &result.selected {
+            assert!(
+                selected.idea.user_priority > -10,
+                "deleted idea should not appear in allocation results"
+            );
+        }
     }
 }

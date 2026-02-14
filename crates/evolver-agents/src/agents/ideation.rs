@@ -323,6 +323,8 @@ pub fn parse_ideas_from_json(
             generation,
             scores: None,
             created_at: chrono::Utc::now(),
+            user_priority: 0,
+            source: "agent".to_string(),
         })
         .collect();
 
@@ -498,6 +500,8 @@ mod tests {
             generation: 1,
             scores: None,
             created_at: chrono::Utc::now(),
+            user_priority: 0,
+            source: "agent".to_string(),
         }
     }
 

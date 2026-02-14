@@ -18,7 +18,7 @@ use evolver_core::config::EvolverConfig;
 use evolver_core::db::ProjectDb;
 use evolver_core::state::{ActiveWorker, DaemonState};
 use evolver_core::types::{
-    FailureInsights, IdeaId, IdeaStatus, ImprovementAxis, KnowledgeBrief, Phase, Idea,
+    FailureInsights, IdeaId, IdeaStatus, ImprovementAxis, KnowledgeBrief, MergeMode, Phase, Idea,
 };
 use evolver_registry::evolution::{
     evolve_generation, EvolutionConfig, GenerationResult as EvoGenerationResult,
@@ -380,7 +380,14 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         };
 
         match run_discovery(self.client.clone(), tools, &config).await {
-            Ok(output) => Ok(output.axes),
+            Ok(output) => {
+                // Seed discovered axes into the steering table
+                let axis_names: Vec<String> = output.axes.iter().map(|a| a.name.clone()).collect();
+                if let Ok(db_guard) = self.db.lock() {
+                    let _ = db_guard.seed_steering_axes(&axis_names);
+                }
+                Ok(output.axes)
+            }
             Err(e) => {
                 self.emit(DaemonEvent::Error(format!("Discovery failed: {}", e)));
                 // Return a minimal fallback axis so the pipeline continues
@@ -539,6 +546,21 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             by_role
         };
 
+        // Read steering weights to include as context for ideation
+        let steering_context = {
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
+            let steering = db_guard.get_steering_axes().unwrap_or_default();
+            if steering.is_empty() {
+                String::new()
+            } else {
+                let weights: Vec<String> = steering
+                    .iter()
+                    .map(|a| format!("{}: {}/10", a.axis, a.weight))
+                    .collect();
+                format!("\nUser steering priorities: {}", weights.join(", "))
+            }
+        };
+
         // Build context from previous phases
         let previous_ideas: Vec<String> = {
             let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
@@ -550,11 +572,17 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 .collect()
         };
 
-        let context = IdeationContext {
-            project_summary: format!(
-                "Project at {}",
+        let project_summary = if steering_context.is_empty() {
+            format!("Project at {}", self.git.project_path().display())
+        } else {
+            format!(
+                "Project at {}{steering_context}",
                 self.git.project_path().display()
-            ),
+            )
+        };
+
+        let context = IdeationContext {
+            project_summary,
             axes: axes.to_vec(),
             research_brief: brief.clone(),
             failure_insights: insights.clone(),
@@ -917,34 +945,56 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             st.phase = Phase::Reviewing;
         }
 
+        // Read merge mode from DB
+        let merge_mode = {
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
+            db_guard.get_merge_mode().unwrap_or(MergeMode::Auto)
+        };
+
         // Step 1: Perform git operations (merge/delete) WITHOUT holding the DB lock.
         // Collect outcomes so we can update the DB afterward.
         struct ReviewOutcome {
             idea_id: IdeaId,
             merged: bool,
+            merge_pending: bool,
             failure_reason: Option<String>,
         }
 
         let mut outcomes = Vec::with_capacity(results.len());
         for result in results {
             if result.passed && !result.branch_name.is_empty() {
-                match self.git.merge_branch(&result.branch_name) {
-                    Ok(()) => {
-                        outcomes.push(ReviewOutcome {
-                            idea_id: result.idea_id.clone(),
-                            merged: true,
-                            failure_reason: None,
-                        });
+                match merge_mode {
+                    MergeMode::Auto => {
+                        match self.git.merge_branch(&result.branch_name) {
+                            Ok(()) => {
+                                outcomes.push(ReviewOutcome {
+                                    idea_id: result.idea_id.clone(),
+                                    merged: true,
+                                    merge_pending: false,
+                                    failure_reason: None,
+                                });
+                            }
+                            Err(e) => {
+                                self.emit(DaemonEvent::Error(format!(
+                                    "Merge conflict for {}: {}",
+                                    result.idea_id, e
+                                )));
+                                outcomes.push(ReviewOutcome {
+                                    idea_id: result.idea_id.clone(),
+                                    merged: false,
+                                    merge_pending: false,
+                                    failure_reason: Some(format!("Merge failed: {}", e)),
+                                });
+                            }
+                        }
                     }
-                    Err(e) => {
-                        self.emit(DaemonEvent::Error(format!(
-                            "Merge conflict for {}: {}",
-                            result.idea_id, e
-                        )));
+                    MergeMode::Manual => {
+                        // Don't merge — set to MergePending, keep branch alive
                         outcomes.push(ReviewOutcome {
                             idea_id: result.idea_id.clone(),
                             merged: false,
-                            failure_reason: Some(format!("Merge failed: {}", e)),
+                            merge_pending: true,
+                            failure_reason: None,
                         });
                     }
                 }
@@ -953,18 +1003,21 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 outcomes.push(ReviewOutcome {
                     idea_id: result.idea_id.clone(),
                     merged: true,
+                    merge_pending: false,
                     failure_reason: None,
                 });
             } else {
                 outcomes.push(ReviewOutcome {
                     idea_id: result.idea_id.clone(),
                     merged: false,
+                    merge_pending: false,
                     failure_reason: Some(result.feedback.clone()),
                 });
             }
 
-            // Clean up the branch (both passed and failed)
-            if !result.branch_name.is_empty() {
+            // Only delete branch if not merge-pending
+            let is_pending = outcomes.last().map_or(false, |o| o.merge_pending);
+            if !result.branch_name.is_empty() && !is_pending {
                 let _ = self.git.delete_branch(&result.branch_name);
             }
         }
@@ -975,6 +1028,8 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             for (outcome, result) in outcomes.iter().zip(results.iter()) {
                 if outcome.merged {
                     let _ = db_guard.update_idea_status(&outcome.idea_id, IdeaStatus::Merged);
+                } else if outcome.merge_pending {
+                    let _ = db_guard.update_idea_status(&outcome.idea_id, IdeaStatus::MergePending);
                 } else {
                     let _ = db_guard.update_idea_status(&outcome.idea_id, IdeaStatus::Failed);
                     let reason = if result.passed { "merge_conflict" } else { "evaluation_failed" };
@@ -992,9 +1047,10 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             for outcome in &outcomes {
                 if outcome.merged {
                     st.total_ideas_merged += 1;
-                } else {
+                } else if !outcome.merge_pending {
                     st.total_ideas_failed += 1;
                 }
+                // merge_pending ideas are not counted as failed or merged yet
             }
             for result in results {
                 st.total_cost_usd += result.cost;
