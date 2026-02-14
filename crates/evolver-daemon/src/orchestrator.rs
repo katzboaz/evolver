@@ -103,6 +103,8 @@ pub struct EvaluationResult {
     pub score: f64,
     pub passed: bool,
     pub feedback: String,
+    pub branch_name: String,
+    pub diff: String,
     pub cost: f64,
 }
 
@@ -798,6 +800,8 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 score: 0.0,
                 passed: false,
                 feedback: r.details.clone(),
+                branch_name: r.branch_name.clone(),
+                diff: r.diff.clone(),
                 cost: r.cost,
             }).collect());
         }
@@ -834,6 +838,8 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                         score: output.scores.aggregate_score as f64,
                         passed: output.scores.aggregate_score >= 0.5,
                         feedback: output.scores.feedback,
+                        branch_name: result.branch_name.clone(),
+                        diff: result.diff.clone(),
                         cost: result.cost,
                     },
                     Err(e) => EvaluationResult {
@@ -841,6 +847,8 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                         score: 0.0,
                         passed: false,
                         feedback: format!("Evaluation error: {}", e),
+                        branch_name: result.branch_name.clone(),
+                        diff: result.diff.clone(),
                         cost: result.cost,
                     },
                 }
@@ -850,6 +858,8 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                     score: 0.0,
                     passed: false,
                     feedback: result.details.clone(),
+                    branch_name: result.branch_name.clone(),
+                    diff: result.diff.clone(),
                     cost: result.cost,
                 }
             };
@@ -878,7 +888,38 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             let db_guard = self.db.lock().unwrap();
             for result in results {
                 if result.passed {
-                    let _ = db_guard.update_idea_status(&result.idea_id, IdeaStatus::Merged);
+                    // Attempt to merge the branch into main
+                    if !result.branch_name.is_empty() {
+                        match self.git.merge_branch(&result.branch_name) {
+                            Ok(()) => {
+                                let _ = db_guard.update_idea_status(
+                                    &result.idea_id,
+                                    IdeaStatus::Merged,
+                                );
+                            }
+                            Err(e) => {
+                                // Merge conflict — mark as failed
+                                let _ = db_guard.update_idea_status(
+                                    &result.idea_id,
+                                    IdeaStatus::Failed,
+                                );
+                                let _ = db_guard.insert_failure_record(
+                                    &result.idea_id,
+                                    "merge_conflict",
+                                    &format!("Merge failed: {}", e),
+                                );
+                                self.emit(DaemonEvent::Error(format!(
+                                    "Merge conflict for {}: {}",
+                                    result.idea_id, e
+                                )));
+                            }
+                        }
+                    } else {
+                        let _ = db_guard.update_idea_status(
+                            &result.idea_id,
+                            IdeaStatus::Merged,
+                        );
+                    }
                 } else {
                     let _ = db_guard.update_idea_status(&result.idea_id, IdeaStatus::Failed);
                     let _ = db_guard.insert_failure_record(
@@ -886,6 +927,11 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                         "evaluation_failed",
                         &result.feedback,
                     );
+                }
+
+                // Clean up the branch (both passed and failed)
+                if !result.branch_name.is_empty() {
+                    let _ = self.git.delete_branch(&result.branch_name);
                 }
             }
         }
