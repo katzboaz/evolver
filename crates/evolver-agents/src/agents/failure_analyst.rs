@@ -8,7 +8,7 @@ use thiserror::Error;
 
 const DEFAULT_MIN_FAILURES_THRESHOLD: usize = 10;
 
-const SYSTEM_PROMPT: &str = "\
+pub const SYSTEM_PROMPT: &str = "\
 You are a Failure Analyst Agent. Your job is to analyze a history of failed improvement attempts \
 and identify recurring patterns, problematic dependencies, and actionable recommendations.
 

@@ -448,7 +448,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         // Extract failure records under lock, then drop lock before async work.
         // This avoids holding &ProjectDb (which is !Sync due to rusqlite) across await.
         let failures = {
-            let db_guard = self.db.lock().unwrap();
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             db_guard.list_failure_records()
                 .map_err(|e| OrchestratorError::Internal(format!("DB error: {e}")))?
         };
@@ -484,8 +484,9 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             serde_json::to_string_pretty(&failure_data).unwrap_or_default()
         );
 
-        let engine = AgentLoopEngine::new(self.client.clone(), tools, config.budget);
-        match engine.run(&user_message, None).await {
+        let engine = AgentLoopEngine::new(self.client.clone(), tools, config.budget)
+            .with_model(&self.config.general.model);
+        match engine.run(&user_message, Some(evolver_agents::agents::failure_analyst::SYSTEM_PROMPT)).await {
             Ok(loop_result) => {
                 let text = loop_result.final_text.trim();
                 let json_str = if text.starts_with("```") {
@@ -529,14 +530,14 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
         // Get active agents from registry
         let agents = {
-            let reg_guard = self.registry.lock().unwrap();
+            let reg_guard = self.registry.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             let by_role = reg_guard.list_all_agents().unwrap_or_default();
             by_role
         };
 
         // Build context from previous phases
         let previous_ideas: Vec<String> = {
-            let db_guard = self.db.lock().unwrap();
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             db_guard
                 .list_ideas_by_generation(self.generation.saturating_sub(1))
                 .unwrap_or_default()
@@ -562,7 +563,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         match run_ideation(self.client.clone(), budget, agents, context, config).await {
             Ok(output) => {
                 // Store ideas in DB and emit events
-                let db_guard = self.db.lock().unwrap();
+                let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
                 for idea in &output.ideas {
                     let _ = db_guard.insert_idea(idea);
                     self.emit(DaemonEvent::IdeaGenerated {
@@ -896,7 +897,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         }
 
         {
-            let db_guard = self.db.lock().unwrap();
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             for result in results {
                 if result.passed {
                     // Attempt to merge the branch into main
@@ -979,7 +980,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
         // Get all agents from registry
         let agents = {
-            let reg_guard = self.registry.lock().unwrap();
+            let reg_guard = self.registry.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             reg_guard.list_all_agents().unwrap_or_default()
         };
 
@@ -989,7 +990,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
         // Build generation results per agent from DB ideas
         let ideas = {
-            let db_guard = self.db.lock().unwrap();
+            let db_guard = self.db.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
             db_guard.list_ideas_by_generation(self.generation).unwrap_or_default()
         };
 
@@ -1032,7 +1033,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         let outcome = evolve_generation(&agents, &gen_results, &evo_config);
 
         // Apply evolution: retire and register in registry
-        let reg_guard = self.registry.lock().unwrap();
+        let reg_guard = self.registry.lock().map_err(|e| OrchestratorError::Internal(format!("lock poisoned: {e}")))?;
 
         for agent_id in &outcome.retired {
             let _ = reg_guard.retire_agent(agent_id);
