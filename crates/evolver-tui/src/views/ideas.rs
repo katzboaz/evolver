@@ -1,6 +1,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use crate::app::App;
@@ -12,14 +13,25 @@ pub fn render(f: &mut Frame, app: &App) {
     let idea_count = app.ideas.len();
     let selected_idx = if idea_count > 0 { app.scroll_offset().min(idea_count - 1) } else { 0 };
 
-    // Main layout
+    let has_input = app.input_mode.is_some();
+
+    // Main layout — reserve extra space for input bar when active
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Header
-            Constraint::Min(0),     // Body
-            Constraint::Length(3), // Footer
-        ])
+        .constraints(if has_input {
+            vec![
+                Constraint::Length(3), // Header
+                Constraint::Min(0),    // Body
+                Constraint::Length(3), // Footer
+                Constraint::Length(3), // Input bar
+            ]
+        } else {
+            vec![
+                Constraint::Length(3), // Header
+                Constraint::Min(0),    // Body
+                Constraint::Length(3), // Footer
+            ]
+        })
         .split(f.area());
 
     // Header
@@ -59,6 +71,15 @@ pub fn render(f: &mut Frame, app: &App) {
                 let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("?");
                 let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("untitled");
                 let score = val.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let priority = val.get("user_priority").and_then(|v| v.as_i64()).unwrap_or(0);
+
+                let priority_indicator = match priority {
+                    p if p >= 2 => "++",
+                    1 => "+ ",
+                    -1 => "- ",
+                    p if p <= -2 => "--",
+                    _ => "  ",
+                };
 
                 let id_short = if id.len() > 8 { &id[..8] } else { id };
                 let title_display = if title.len() > 40 {
@@ -67,7 +88,7 @@ pub fn render(f: &mut Frame, app: &App) {
                     title.to_string()
                 };
 
-                let line = format!("{} | {:12} | {:.1} | {}", id_short, status, score, title_display);
+                let line = format!("{} {} | {:12} | {:.1} | {}", priority_indicator, id_short, status, score, title_display);
 
                 let style = if idx == selected_idx {
                     Style::default()
@@ -106,11 +127,35 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 
     // Footer
-    let footer_text = " j/k: scroll | Enter: detail | 1-8: switch view | q: quit ";
+    let footer_text = " +/-: priority | d: delete | a: add idea | R: retry | j/k: navigate ";
     let footer = Paragraph::new(footer_text)
         .style(Style::default().fg(Color::Gray))
-        .block(Block::default().borders(Borders::ALL).title(" Navigation "));
+        .block(Block::default().borders(Borders::ALL).title(" Actions "));
     f.render_widget(footer, main_chunks[2]);
+
+    // Input bar (when input mode is active)
+    if let Some(ref input) = app.input_mode {
+        let input_text = Line::from(vec![
+            Span::styled(
+                &input.prompt,
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(&input.buffer),
+            Span::styled(
+                "_",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::SLOW_BLINK),
+            ),
+        ]);
+        let input_bar = Paragraph::new(input_text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Input ")
+                .style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(input_bar, main_chunks[3]);
+    }
 }
 
 #[cfg(test)]

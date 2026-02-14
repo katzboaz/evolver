@@ -99,7 +99,7 @@ fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_run
     let conn_color = if app.connection_ok { Color::Green } else { Color::Red };
     let conn_text = if app.connection_ok { "connected" } else { "disconnected" };
 
-    let header_text = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" evolver-rs ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::raw("| "),
         Span::styled(format!("Gen {}", generation), Style::default().fg(Color::Yellow)),
@@ -111,7 +111,25 @@ fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_run
         Span::styled(elapsed, Style::default().fg(Color::Gray)),
         Span::raw(" | "),
         Span::styled(conn_text, Style::default().fg(conn_color)),
-    ]);
+    ];
+
+    // Show merge mode badge when in Manual mode
+    if app.merge_mode == "Manual" {
+        let pending_count = app
+            .ideas
+            .iter()
+            .filter(|i| i.get("status").and_then(|s| s.as_str()) == Some("MergePending"))
+            .count();
+        spans.push(Span::raw(" | "));
+        spans.push(Span::styled(
+            format!("MANUAL ({} pending)", pending_count),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let header_text = Line::from(spans);
 
     let header = Paragraph::new(header_text)
         .block(Block::default().borders(Borders::ALL));
