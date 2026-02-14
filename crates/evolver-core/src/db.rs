@@ -112,6 +112,18 @@ fn migrations() -> Migrations<'static> {
                 updated_at TEXT NOT NULL
             );"
         ),
+        M::up(
+            "ALTER TABLE ideas ADD COLUMN user_priority INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE ideas ADD COLUMN source TEXT NOT NULL DEFAULT 'agent';
+
+             DROP TABLE IF EXISTS steering;
+             CREATE TABLE steering (
+                 axis TEXT PRIMARY KEY,
+                 weight INTEGER NOT NULL DEFAULT 5,
+                 updated_at TEXT NOT NULL
+             );
+             INSERT INTO steering (axis, weight, updated_at) VALUES ('_merge_mode', 0, datetime('now'));"
+        ),
     ])
 }
 
@@ -140,8 +152,9 @@ impl ProjectDb {
     pub fn insert_idea(&self, idea: &Idea) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO ideas (id, title, description, idea_type, complexity, rationale,
-             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at,
+             user_priority, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 idea.id.as_str(),
                 idea.title,
@@ -156,6 +169,8 @@ impl ProjectDb {
                 idea.generation,
                 idea.scores.as_ref().map(|s| serde_json::to_string(s)).transpose()?,
                 idea.created_at.to_rfc3339(),
+                idea.user_priority,
+                idea.source,
             ],
         )?;
         Ok(())
@@ -164,7 +179,8 @@ impl ProjectDb {
     pub fn get_idea(&self, id: &IdeaId) -> DbResult<Option<Idea>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, description, idea_type, complexity, rationale,
-             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at
+             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at,
+             user_priority, source
              FROM ideas WHERE id = ?1"
         )?;
         let mut rows = stmt.query(params![id.as_str()])?;
@@ -185,7 +201,8 @@ impl ProjectDb {
     pub fn list_all_ideas(&self) -> DbResult<Vec<Idea>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, description, idea_type, complexity, rationale,
-             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at
+             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at,
+             user_priority, source
              FROM ideas ORDER BY created_at"
         )?;
         let rows = stmt.query_map([], |row| {
@@ -201,7 +218,8 @@ impl ProjectDb {
     pub fn list_ideas_by_generation(&self, generation: u32) -> DbResult<Vec<Idea>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, description, idea_type, complexity, rationale,
-             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at
+             files_likely_affected, status, pool, source_agent_id, generation, scores, created_at,
+             user_priority, source
              FROM ideas WHERE generation = ?1 ORDER BY created_at"
         )?;
         let rows = stmt.query_map(params![generation], |row| {
@@ -241,7 +259,70 @@ impl ProjectDb {
             created_at: chrono::DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .map_err(|e| DbError::NotFound(e.to_string()))?,
+            user_priority: row.get(13)?,
+            source: row.get(14)?,
         })
+    }
+
+    // --- Idea Priority ---
+
+    pub fn update_idea_priority(&self, id: &IdeaId, priority: i32) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE ideas SET user_priority = ?1 WHERE id = ?2",
+            params![priority, id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    // --- Steering ---
+
+    pub fn get_steering_axes(&self) -> DbResult<Vec<SteeringAxis>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT axis, weight, updated_at FROM steering WHERE axis NOT LIKE '\\_%' ESCAPE '\\' ORDER BY axis"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SteeringAxis {
+                axis: row.get(0)?,
+                weight: row.get(1)?,
+                updated_at: row.get(2)?,
+            })
+        })?;
+        let mut axes = Vec::new();
+        for row in rows { axes.push(row?); }
+        Ok(axes)
+    }
+
+    pub fn set_steering_weight(&self, axis: &str, weight: u32) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO steering (axis, weight, updated_at) VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT(axis) DO UPDATE SET weight = ?2, updated_at = datetime('now')",
+            params![axis, weight],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_merge_mode(&self) -> DbResult<MergeMode> {
+        let weight: u32 = self.conn.query_row(
+            "SELECT weight FROM steering WHERE axis = '_merge_mode'",
+            [],
+            |row| row.get(0),
+        ).unwrap_or(0);
+        Ok(if weight == 1 { MergeMode::Manual } else { MergeMode::Auto })
+    }
+
+    pub fn set_merge_mode(&self, mode: MergeMode) -> DbResult<()> {
+        let weight = match mode { MergeMode::Auto => 0, MergeMode::Manual => 1 };
+        self.set_steering_weight("_merge_mode", weight)
+    }
+
+    pub fn seed_steering_axes(&self, axes: &[String]) -> DbResult<()> {
+        for axis in axes {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO steering (axis, weight, updated_at) VALUES (?1, 5, datetime('now'))",
+                params![axis],
+            )?;
+        }
+        Ok(())
     }
 
     // --- Failure Records ---
@@ -293,18 +374,8 @@ mod tests {
         ProjectDb::open_in_memory().unwrap()
     }
 
-    #[test]
-    fn test_db_initialization() {
-        let db = test_db();
-        // Should not panic -- schema was created
-        let count: i64 = db.conn.query_row("SELECT COUNT(*) FROM ideas", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn test_insert_and_get_idea() {
-        let db = test_db();
-        let idea = Idea {
+    fn make_test_idea() -> Idea {
+        Idea {
             id: IdeaId::new(),
             title: "Test idea".to_string(),
             description: "A test".to_string(),
@@ -318,31 +389,38 @@ mod tests {
             generation: 1,
             scores: None,
             created_at: chrono::Utc::now(),
-        };
+            user_priority: 0,
+            source: "agent".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_db_initialization() {
+        let db = test_db();
+        // Should not panic -- schema was created
+        let count: i64 = db.conn.query_row("SELECT COUNT(*) FROM ideas", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_insert_and_get_idea() {
+        let db = test_db();
+        let idea = make_test_idea();
         db.insert_idea(&idea).unwrap();
         let fetched = db.get_idea(&idea.id).unwrap().unwrap();
         assert_eq!(fetched.title, "Test idea");
         assert_eq!(fetched.status, IdeaStatus::Queued);
+        assert_eq!(fetched.user_priority, 0);
+        assert_eq!(fetched.source, "agent");
     }
 
     #[test]
     fn test_update_idea_status() {
         let db = test_db();
-        let idea = Idea {
-            id: IdeaId::new(),
-            title: "Updatable".to_string(),
-            description: "Will update".to_string(),
-            idea_type: IdeaType::Bug,
-            complexity: Complexity::Small,
-            rationale: "Test".to_string(),
-            files_likely_affected: vec![],
-            status: IdeaStatus::Queued,
-            pool: Pool::Exploit,
-            source_agent_id: AgentId::new(),
-            generation: 1,
-            scores: None,
-            created_at: chrono::Utc::now(),
-        };
+        let mut idea = make_test_idea();
+        idea.title = "Updatable".to_string();
+        idea.description = "Will update".to_string();
+        idea.idea_type = IdeaType::Bug;
         db.insert_idea(&idea).unwrap();
         db.update_idea_status(&idea.id, IdeaStatus::Executing).unwrap();
         let fetched = db.get_idea(&idea.id).unwrap().unwrap();
@@ -353,21 +431,9 @@ mod tests {
     fn test_list_ideas_by_generation() {
         let db = test_db();
         for i in 0..5 {
-            let idea = Idea {
-                id: IdeaId::new(),
-                title: format!("Idea {i}"),
-                description: "test".to_string(),
-                idea_type: IdeaType::Feature,
-                complexity: Complexity::Small,
-                rationale: "test".to_string(),
-                files_likely_affected: vec![],
-                status: IdeaStatus::Queued,
-                pool: Pool::Exploit,
-                source_agent_id: AgentId::new(),
-                generation: if i < 3 { 1 } else { 2 },
-                scores: None,
-                created_at: chrono::Utc::now(),
-            };
+            let mut idea = make_test_idea();
+            idea.title = format!("Idea {i}");
+            idea.generation = if i < 3 { 1 } else { 2 };
             db.insert_idea(&idea).unwrap();
         }
         let gen1 = db.list_ideas_by_generation(1).unwrap();
@@ -384,5 +450,72 @@ mod tests {
         let failures = db.list_failure_records().unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].reason, "Build failed");
+    }
+
+    #[test]
+    fn test_update_idea_priority() {
+        let db = test_db();
+        let idea = make_test_idea();
+        db.insert_idea(&idea).unwrap();
+        db.update_idea_priority(&idea.id, 2).unwrap();
+        let fetched = db.get_idea(&idea.id).unwrap().unwrap();
+        assert_eq!(fetched.user_priority, 2);
+    }
+
+    #[test]
+    fn test_steering_crud() {
+        let db = test_db();
+        db.set_steering_weight("security", 8).unwrap();
+        db.set_steering_weight("testing", 3).unwrap();
+        let axes = db.get_steering_axes().unwrap();
+        assert_eq!(axes.len(), 2);
+        assert_eq!(axes[0].axis, "security");
+        assert_eq!(axes[0].weight, 8);
+    }
+
+    #[test]
+    fn test_merge_mode_default_auto() {
+        let db = test_db();
+        assert_eq!(db.get_merge_mode().unwrap(), MergeMode::Auto);
+    }
+
+    #[test]
+    fn test_merge_mode_toggle() {
+        let db = test_db();
+        db.set_merge_mode(MergeMode::Manual).unwrap();
+        assert_eq!(db.get_merge_mode().unwrap(), MergeMode::Manual);
+        db.set_merge_mode(MergeMode::Auto).unwrap();
+        assert_eq!(db.get_merge_mode().unwrap(), MergeMode::Auto);
+    }
+
+    #[test]
+    fn test_seed_steering_axes() {
+        let db = test_db();
+        let axes = vec!["security".to_string(), "testing".to_string(), "performance".to_string()];
+        db.seed_steering_axes(&axes).unwrap();
+        let fetched = db.get_steering_axes().unwrap();
+        assert_eq!(fetched.len(), 3);
+        // All should have default weight of 5
+        for axis in &fetched {
+            assert_eq!(axis.weight, 5);
+        }
+        // Seeding again should not change existing weights
+        db.set_steering_weight("security", 8).unwrap();
+        db.seed_steering_axes(&axes).unwrap();
+        let fetched = db.get_steering_axes().unwrap();
+        let security = fetched.iter().find(|a| a.axis == "security").unwrap();
+        assert_eq!(security.weight, 8); // unchanged by re-seed
+    }
+
+    #[test]
+    fn test_insert_idea_with_user_source() {
+        let db = test_db();
+        let mut idea = make_test_idea();
+        idea.user_priority = 1;
+        idea.source = "user".to_string();
+        db.insert_idea(&idea).unwrap();
+        let fetched = db.get_idea(&idea.id).unwrap().unwrap();
+        assert_eq!(fetched.user_priority, 1);
+        assert_eq!(fetched.source, "user");
     }
 }

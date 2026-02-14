@@ -68,6 +68,7 @@ pub enum IdeaStatus {
     Executing,
     Validating,
     Evaluating,
+    MergePending,
     Merged,
     Failed,
 }
@@ -83,8 +84,25 @@ impl IdeaStatus {
                 | (IdeaStatus::Validating, IdeaStatus::Failed)
                 | (IdeaStatus::Evaluating, IdeaStatus::Merged)
                 | (IdeaStatus::Evaluating, IdeaStatus::Failed)
+                | (IdeaStatus::Evaluating, IdeaStatus::MergePending)
+                | (IdeaStatus::MergePending, IdeaStatus::Merged)
+                | (IdeaStatus::MergePending, IdeaStatus::Failed)
+                | (IdeaStatus::Failed, IdeaStatus::Queued)
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeMode {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteeringAxis {
+    pub axis: String,
+    pub weight: u32,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +191,13 @@ pub struct Idea {
     pub generation: u32,
     pub scores: Option<EvaluationScores>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub user_priority: i32,
+    #[serde(default = "default_source")]
+    pub source: String,
 }
+
+fn default_source() -> String { "agent".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluationScores {
@@ -344,6 +368,10 @@ mod tests {
             (IdeaStatus::Validating, IdeaStatus::Failed),
             (IdeaStatus::Evaluating, IdeaStatus::Merged),
             (IdeaStatus::Evaluating, IdeaStatus::Failed),
+            (IdeaStatus::Evaluating, IdeaStatus::MergePending),
+            (IdeaStatus::MergePending, IdeaStatus::Merged),
+            (IdeaStatus::MergePending, IdeaStatus::Failed),
+            (IdeaStatus::Failed, IdeaStatus::Queued),
         ];
         for (from, to) in valid_transitions {
             assert!(from.can_transition_to(&to), "{from:?} -> {to:?} should be valid");
@@ -355,6 +383,14 @@ mod tests {
         assert!(!IdeaStatus::Queued.can_transition_to(&IdeaStatus::Merged));
         assert!(!IdeaStatus::Failed.can_transition_to(&IdeaStatus::Executing));
         assert!(!IdeaStatus::Merged.can_transition_to(&IdeaStatus::Failed));
+    }
+
+    #[test]
+    fn test_idea_status_merge_pending_transitions() {
+        assert!(IdeaStatus::Evaluating.can_transition_to(&IdeaStatus::MergePending));
+        assert!(IdeaStatus::MergePending.can_transition_to(&IdeaStatus::Merged));
+        assert!(IdeaStatus::MergePending.can_transition_to(&IdeaStatus::Failed));
+        assert!(IdeaStatus::Failed.can_transition_to(&IdeaStatus::Queued));
     }
 
     #[test]
@@ -380,12 +416,16 @@ mod tests {
             generation: 1,
             scores: None,
             created_at: chrono::Utc::now(),
+            user_priority: 0,
+            source: "agent".to_string(),
         };
         let json = serde_json::to_string(&idea).unwrap();
         let deserialized: Idea = serde_json::from_str(&json).unwrap();
         assert_eq!(idea.id, deserialized.id);
         assert_eq!(idea.title, deserialized.title);
         assert_eq!(idea.status, deserialized.status);
+        assert_eq!(idea.user_priority, deserialized.user_priority);
+        assert_eq!(idea.source, deserialized.source);
     }
 
     #[test]
