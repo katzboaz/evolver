@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string());
 
-    let _client = DaemonClient::new(&daemon_url);
+    let client = DaemonClient::new(&daemon_url);
 
     // Set up the terminal.
     enable_raw_mode()?;
@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Run the main application loop.
     let mut app = App::new();
-    let result = run_loop(&mut terminal, &mut app);
+    let result = run_loop(&mut terminal, &mut app, &client).await;
 
     // Restore the terminal regardless of outcome.
     disable_raw_mode()?;
@@ -56,26 +56,45 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The main event loop: poll terminal events and render on each tick.
-fn run_loop(
+/// The main event loop: poll terminal events and daemon status on each tick.
+async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
+    client: &DaemonClient,
 ) -> anyhow::Result<()> {
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
+
     loop {
         // Draw
         terminal.draw(|f| {
             match app.current_view {
                 View::Dashboard => views::dashboard::render(f, app),
                 View::WorkerDetail => views::worker_detail::render(f, app),
-                // All other views fall back to the dashboard placeholder for now.
-                _ => views::dashboard::render(f, app),
+                View::Ideas => views::ideas::render(f, app),
+                View::Registry => views::registry::render(f, app),
+                View::History => views::history::render(f, app),
+                View::Failures => views::failures::render(f, app),
+                View::Research => views::research::render(f, app),
+                View::MergeQueue => views::merge_queue::render(f, app),
             }
         })?;
 
-        // Poll for events with a 250ms timeout (4 fps).
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                app.handle_key(key);
+        // Use tokio::select to handle both terminal events and daemon polling
+        tokio::select! {
+            _ = poll_interval.tick() => {
+                // Poll daemon status
+                if let Ok(status) = client.get_status().await {
+                    app.status = Some(status);
+                }
+            }
+            ready = tokio::task::spawn_blocking(|| {
+                event::poll(Duration::from_millis(50)).unwrap_or(false)
+            }) => {
+                if ready.unwrap_or(false) {
+                    if let Event::Key(key) = event::read()? {
+                        app.handle_key(key);
+                    }
+                }
             }
         }
 
