@@ -184,9 +184,42 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Commands::Init) => {
-            println!("Initializing evolver for project: {}", cli.project);
-            // TODO: Create .evolver/ directory, config file, DB
-            println!("Created .evolver/ directory");
+            let project_path = std::path::Path::new(&cli.project).canonicalize()
+                .unwrap_or_else(|_| std::path::PathBuf::from(&cli.project));
+
+            let evolver_dir = project_path.join(".evolver");
+            if evolver_dir.exists() {
+                eprintln!("Already initialized: {} exists", evolver_dir.display());
+                std::process::exit(1);
+            }
+
+            // Create .evolver/ directory
+            std::fs::create_dir_all(&evolver_dir)?;
+
+            // Write default config
+            let config = evolver_core::config::EvolverConfig::default();
+            let config_path = evolver_core::config::EvolverConfig::project_config_path(&project_path);
+            config.save(&config_path).map_err(|e| anyhow::anyhow!("{}", e))?;
+            println!("Created {}", config_path.display());
+
+            // Create empty database
+            let db_path = evolver_core::config::EvolverConfig::project_db_path(&project_path);
+            let _db = evolver_core::db::ProjectDb::open(&db_path)?;
+            println!("Created {}", db_path.display());
+
+            // Create global registry if it doesn't exist
+            let registry_path = evolver_core::config::EvolverConfig::global_registry_path();
+            if !registry_path.exists() {
+                if let Some(parent) = registry_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let registry = evolver_registry::registry::Registry::open(&registry_path)?;
+                evolver_registry::seeds::bootstrap_registry(&registry)?;
+                println!("Created global registry at {}", registry_path.display());
+            }
+
+            println!("\nInitialized evolver for: {}", project_path.display());
+            println!("Tip: Add '.evolver/' to your .gitignore");
         }
         None => {
             println!("evolver v0.2.0 - Autonomous project evolution");
@@ -226,6 +259,13 @@ mod tests {
     fn test_cli_parse_init() {
         let cli = Cli::try_parse_from(["evolver", "init"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Init)));
+    }
+
+    #[test]
+    fn test_cli_parse_init_with_project() {
+        let cli = Cli::try_parse_from(["evolver", "--project", "/tmp/test", "init"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Init)));
+        assert_eq!(cli.project, "/tmp/test");
     }
 
     #[test]
