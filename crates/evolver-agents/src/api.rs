@@ -228,6 +228,7 @@ struct SseMessageDeltaInner {
 
 // --- Client ---
 
+#[derive(Clone)]
 pub struct AnthropicClient {
     client: reqwest::Client,
     api_key: String,
@@ -752,6 +753,14 @@ mod tests {
         assert!(event.is_none());
         // Buffer should be unchanged
         assert_eq!(buf, "event: message_start\ndata: {\"hello\":true}");
+    }
+
+    #[test]
+    fn test_client_clone() {
+        let client = AnthropicClient::new("sk-test".to_string());
+        let cloned = client.clone();
+        assert_eq!(cloned.base_url, client.base_url);
+        assert_eq!(cloned.api_key, client.api_key);
     }
 
     #[test]
