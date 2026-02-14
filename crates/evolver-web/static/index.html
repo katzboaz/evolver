@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Evolver Dashboard</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: #1a1a1a;
+            color: #e0e0e0;
+            padding: 20px;
+            line-height: 1.6;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+
+        h1 {
+            color: #4CAF50;
+            margin-bottom: 20px;
+            font-size: 2em;
+        }
+
+        h2 {
+            color: #81C784;
+            margin-top: 30px;
+            margin-bottom: 15px;
+            font-size: 1.5em;
+        }
+
+        .config-section {
+            background: #2d2d2d;
+            padding: 20px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+
+        .config-section label {
+            display: block;
+            margin-bottom: 5px;
+            color: #aaa;
+        }
+
+        .config-section input {
+            width: 100%;
+            padding: 10px;
+            background: #3a3a3a;
+            border: 1px solid #555;
+            border-radius: 4px;
+            color: #e0e0e0;
+            font-size: 14px;
+        }
+
+        .controls {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 20px;
+        }
+
+        button {
+            padding: 12px 24px;
+            background: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 500;
+            transition: background 0.2s;
+        }
+
+        button:hover {
+            background: #45a049;
+        }
+
+        button.danger {
+            background: #f44336;
+        }
+
+        button.danger:hover {
+            background: #da190b;
+        }
+
+        button.warning {
+            background: #ff9800;
+        }
+
+        button.warning:hover {
+            background: #e68900;
+        }
+
+        button:disabled {
+            background: #555;
+            cursor: not-allowed;
+        }
+
+        .status-card {
+            background: #2d2d2d;
+            padding: 20px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+
+        .status-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid #444;
+        }
+
+        .status-row:last-child {
+            border-bottom: none;
+        }
+
+        .status-label {
+            color: #aaa;
+        }
+
+        .status-value {
+            color: #e0e0e0;
+            font-weight: 500;
+        }
+
+        .status-value.running {
+            color: #4CAF50;
+        }
+
+        .status-value.idle {
+            color: #ff9800;
+        }
+
+        .events-list {
+            background: #2d2d2d;
+            padding: 20px;
+            border-radius: 8px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+
+        .event-item {
+            background: #3a3a3a;
+            padding: 10px;
+            margin-bottom: 10px;
+            border-radius: 4px;
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+
+        .error-message {
+            background: #f44336;
+            color: white;
+            padding: 15px;
+            border-radius: 4px;
+            margin-bottom: 20px;
+            display: none;
+        }
+
+        .error-message.show {
+            display: block;
+        }
+
+        .loading {
+            display: inline-block;
+            margin-left: 10px;
+            color: #4CAF50;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        .spinner {
+            border: 2px solid #555;
+            border-top: 2px solid #4CAF50;
+            border-radius: 50%;
+            width: 16px;
+            height: 16px;
+            animation: spin 1s linear infinite;
+            display: inline-block;
+            vertical-align: middle;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Evolver Dashboard</h1>
+
+        <div id="error" class="error-message"></div>
+
+        <div class="config-section">
+            <label for="daemon-url">Daemon URL:</label>
+            <input type="text" id="daemon-url" value="http://localhost:3000" placeholder="http://localhost:3000">
+            <button onclick="updateDaemonUrl()" style="margin-top: 10px;">Connect</button>
+        </div>
+
+        <h2>Controls</h2>
+        <div class="controls">
+            <button onclick="sendCommand('run')">Run</button>
+            <button onclick="sendCommand('stop')" class="danger">Stop</button>
+            <button onclick="sendCommand('pause')" class="warning">Pause</button>
+            <button onclick="sendCommand('resume')">Resume</button>
+            <button onclick="refreshStatus()">Refresh Status</button>
+        </div>
+
+        <h2>Status</h2>
+        <div class="status-card" id="status">
+            <div class="status-row">
+                <span class="status-label">Phase:</span>
+                <span class="status-value" id="status-phase">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Generation:</span>
+                <span class="status-value" id="status-generation">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Active Workers:</span>
+                <span class="status-value" id="status-workers">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Running:</span>
+                <span class="status-value" id="status-running">--</span>
+            </div>
+        </div>
+
+        <h2>Events <span id="ws-status" style="font-size: 0.8em; color: #aaa;">(disconnected)</span></h2>
+        <div class="events-list" id="events">
+            <p style="color: #aaa;">No events yet. Waiting for daemon connection...</p>
+        </div>
+    </div>
+
+    <script type="module">
+        import init, {
+            start,
+            connect_daemon,
+            get_status,
+            send_command as wasm_send_command,
+            get_ideas,
+            get_agents
+        } from './pkg/evolver_web.js';
+
+        let ws = null;
+
+        async function main() {
+            // Initialize the WASM module
+            await init();
+            start();
+
+            // Connect to default daemon URL
+            const defaultUrl = document.getElementById('daemon-url').value;
+            connect_daemon(defaultUrl);
+
+            // Initial status fetch
+            await refreshStatus();
+
+            // Connect WebSocket
+            connectWebSocket(defaultUrl);
+        }
+
+        function connectWebSocket(daemonUrl) {
+            const wsUrl = daemonUrl.replace('http://', 'ws://').replace('https://', 'wss://') + '/ws';
+
+            try {
+                ws = new WebSocket(wsUrl);
+
+                ws.onopen = () => {
+                    console.log('WebSocket connected');
+                    document.getElementById('ws-status').textContent = '(connected)';
+                    document.getElementById('ws-status').style.color = '#4CAF50';
+                };
+
+                ws.onmessage = (event) => {
+                    try {
+                        const data = JSON.parse(event.data);
+                        addEvent(data);
+
+                        // Auto-refresh status on certain events
+                        if (data.type && ['GenerationStarted', 'GenerationCompleted', 'WorkerStarted', 'WorkerCompleted'].includes(data.type)) {
+                            refreshStatus();
+                        }
+                    } catch (e) {
+                        console.error('Failed to parse WebSocket message:', e);
+                    }
+                };
+
+                ws.onerror = (error) => {
+                    console.error('WebSocket error:', error);
+                    document.getElementById('ws-status').textContent = '(error)';
+                    document.getElementById('ws-status').style.color = '#f44336';
+                };
+
+                ws.onclose = () => {
+                    console.log('WebSocket disconnected');
+                    document.getElementById('ws-status').textContent = '(disconnected)';
+                    document.getElementById('ws-status').style.color = '#aaa';
+
+                    // Reconnect after 5 seconds
+                    setTimeout(() => {
+                        const currentUrl = document.getElementById('daemon-url').value;
+                        connectWebSocket(currentUrl);
+                    }, 5000);
+                };
+            } catch (e) {
+                console.error('Failed to connect WebSocket:', e);
+                showError('Failed to connect WebSocket: ' + e.message);
+            }
+        }
+
+        window.updateDaemonUrl = function() {
+            const url = document.getElementById('daemon-url').value;
+            connect_daemon(url);
+
+            // Reconnect WebSocket
+            if (ws) {
+                ws.close();
+            }
+            connectWebSocket(url);
+
+            // Refresh status
+            refreshStatus();
+        };
+
+        window.refreshStatus = async function() {
+            try {
+                const statusJson = await get_status();
+                const status = JSON.parse(statusJson);
+
+                document.getElementById('status-phase').textContent = status.phase || '--';
+                document.getElementById('status-generation').textContent = status.generation || 0;
+                document.getElementById('status-workers').textContent = status.active_workers || 0;
+
+                const runningEl = document.getElementById('status-running');
+                runningEl.textContent = status.is_running ? 'Yes' : 'No';
+                runningEl.className = 'status-value ' + (status.is_running ? 'running' : 'idle');
+
+                hideError();
+            } catch (e) {
+                console.error('Failed to get status:', e);
+                showError('Failed to get status: ' + e);
+            }
+        };
+
+        window.sendCommand = async function(cmd) {
+            try {
+                const response = await wasm_send_command(cmd);
+                console.log('Command response:', response);
+
+                // Refresh status after command
+                setTimeout(refreshStatus, 500);
+                hideError();
+            } catch (e) {
+                console.error('Failed to send command:', e);
+                showError('Failed to send command: ' + e);
+            }
+        };
+
+        function addEvent(eventData) {
+            const eventsDiv = document.getElementById('events');
+
+            // Remove "no events" message
+            if (eventsDiv.querySelector('p')) {
+                eventsDiv.innerHTML = '';
+            }
+
+            const eventItem = document.createElement('div');
+            eventItem.className = 'event-item';
+            eventItem.textContent = JSON.stringify(eventData, null, 2);
+
+            // Add to top of list
+            eventsDiv.insertBefore(eventItem, eventsDiv.firstChild);
+
+            // Limit to 50 events
+            while (eventsDiv.children.length > 50) {
+                eventsDiv.removeChild(eventsDiv.lastChild);
+            }
+        }
+
+        function showError(message) {
+            const errorDiv = document.getElementById('error');
+            errorDiv.textContent = message;
+            errorDiv.classList.add('show');
+        }
+
+        function hideError() {
+            const errorDiv = document.getElementById('error');
+            errorDiv.classList.remove('show');
+        }
+
+        // Start the app
+        main().catch(console.error);
+    </script>
+</body>
+</html>

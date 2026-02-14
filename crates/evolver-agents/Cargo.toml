@@ -1,0 +1,24 @@
+[package]
+name = "evolver-agents"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+evolver-core.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+futures.workspace = true
+glob.workspace = true
+regex.workspace = true
+async-trait = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"

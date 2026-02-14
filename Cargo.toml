@@ -1,0 +1,86 @@
+[package]
+name = "evolver-workspace"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/evolver-core",
+    "crates/evolver-agents",
+    "crates/evolver-registry",
+    "crates/evolver-daemon",
+    "crates/evolver-tui",
+    "crates/evolver-web",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+# HTTP client (for Anthropic API)
+reqwest = { version = "0.12", features = ["json", "stream"] }
+# Database
+rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite_migration = "1.0"
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+# IDs
+uuid = { version = "1", features = ["v4", "serde"] }
+# Error handling
+thiserror = "2"
+anyhow = "1"
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# HTTP server
+axum = { version = "0.8", features = ["ws"] }
+# WebSocket
+tokio-tungstenite = "0.26"
+# TUI - TODO: ftui may not be published yet; using ratatui as placeholder
+# ftui = "0.1"
+ratatui = "0.29"
+crossterm = "0.28"
+# Git
+git2 = "0.20"
+# Config
+toml = "0.8"
+# Glob/regex
+glob = "0.3"
+regex = "1"
+# HTTP middleware
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors"] }
+# Futures
+futures = "0.3"
+# Paths
+dirs = "6"
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+# Testing
+tempfile = "3"
+
+# Internal crates
+evolver-core = { path = "crates/evolver-core" }
+evolver-agents = { path = "crates/evolver-agents" }
+evolver-registry = { path = "crates/evolver-registry" }
+
+[dev-dependencies]
+evolver-core = { path = "crates/evolver-core" }
+evolver-agents = { path = "crates/evolver-agents" }
+evolver-registry = { path = "crates/evolver-registry" }
+evolver-daemon = { path = "crates/evolver-daemon" }
+tokio = { version = "1", features = ["full", "test-util"] }
+async-trait = "0.1"
+tempfile = "3"
+axum = { version = "0.8", features = ["ws"] }
+tower = "0.5"
+serde_json = "1"

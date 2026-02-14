@@ -1,0 +1,19 @@
+[package]
+name = "evolver-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+evolver-core.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+# TODO: replace ratatui with ftui when it is published on crates.io
+# ftui.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+futures.workspace = true

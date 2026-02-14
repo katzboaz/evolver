@@ -1,0 +1,30 @@
+# Build artifacts
+/target
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Agent build artifacts
+/agent_docs/
+
+# Database files (generated at runtime)
+*.db
+*.db-journal
+*.db-wal
+
+# WASM build output
+/crates/evolver-web/pkg/

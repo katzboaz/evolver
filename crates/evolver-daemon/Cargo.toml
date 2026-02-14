@@ -1,0 +1,28 @@
+[package]
+name = "evolver-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+evolver-core.workspace = true
+evolver-agents.workspace = true
+evolver-registry.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tokio-tungstenite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+futures.workspace = true
+git2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+async-trait = "0.1"
