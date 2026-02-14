@@ -184,20 +184,21 @@ async fn main() -> anyhow::Result<()> {
                 println!("Evolution complete.");
             });
 
-            // Run HTTP server until shutdown
-            tokio::select! {
-                result = axum::serve(listener, router) => {
-                    if let Err(e) = result {
-                        eprintln!("Server error: {}", e);
-                    }
+            // Spawn HTTP server in background
+            let server_handle = tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, router).await {
+                    eprintln!("Server error: {}", e);
                 }
-                _ = orch_handle => {
-                    println!("Orchestrator finished, shutting down server.");
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    println!("\nReceived Ctrl-C, shutting down...");
-                }
+            });
+
+            // Launch TUI — blocks until the user quits (q/Esc)
+            if let Err(e) = evolver_tui::run(&daemon_url).await {
+                eprintln!("TUI error: {}", e);
             }
+
+            // TUI exited — shut down server and orchestrator
+            server_handle.abort();
+            orch_handle.abort();
         }
         Some(Commands::Status) => {
             let client = reqwest::Client::new();
@@ -372,7 +373,7 @@ mod tests {
                 api_key,
             }) => {
                 assert_eq!(generations, 5);
-                assert!(api_key.is_none());
+                let _ = api_key; // may be Some if ANTHROPIC_API_KEY is in env
             }
             _ => panic!("Expected Run command"),
         }

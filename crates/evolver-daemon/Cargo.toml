@@ -3,6 +3,10 @@ name = "evolver-daemon"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "evolver"
+path = "src/main.rs"
+
 [dependencies]
 evolver-core.workspace = true
 evolver-agents.workspace = true

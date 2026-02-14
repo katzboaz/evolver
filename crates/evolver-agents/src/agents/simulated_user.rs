@@ -29,7 +29,7 @@ pub struct UserPersona {
 ///
 /// Returns `EvaluationScores` with scores (0.0-1.0) at each level plus
 /// an aggregate score and textual feedback.
-pub async fn run_simulated_user<C: ApiClient>(
+pub async fn run_simulated_user<C: ApiClient + Clone>(
     client: C,
     persona: &UserPersona,
     worktree_path: &Path,
@@ -37,6 +37,8 @@ pub async fn run_simulated_user<C: ApiClient>(
     budget: BudgetConfig,
     model: &str,
 ) -> Result<SimulatedUserOutput> {
+    let followup_client = client.clone();
+
     let tools: Vec<Box<dyn Tool>> = vec![
         Box::new(BashTool::new(worktree_path.to_path_buf())),
         Box::new(FileReadTool::new(worktree_path.to_path_buf())),
@@ -52,11 +54,114 @@ pub async fn run_simulated_user<C: ApiClient>(
         .await
         .map_err(|e| anyhow::anyhow!("agent loop failed: {e}"))?;
 
-    let scores = parse_evaluation_scores(&result)?;
+    // Try to parse scores from the agent's final text
+    let scores = match parse_evaluation_scores(&result) {
+        Ok(scores) => scores,
+        Err(first_err) => {
+            // Agent didn't output clean JSON in final text (common after multi-turn tool use).
+            // Make a single follow-up API call to extract the scores.
+            tracing::warn!(
+                "Evaluation JSON not found in final text, attempting follow-up extraction: {first_err}"
+            );
+            extract_scores_with_followup(&followup_client, &result.final_text, model)
+                .await
+                .context("follow-up extraction also failed")?
+        }
+    };
 
     Ok(SimulatedUserOutput {
         scores,
         agent_result: result,
+    })
+}
+
+/// When the evaluation agent doesn't include the JSON block in its final text,
+/// make a single cheap API call to extract the scores from the agent's output.
+async fn extract_scores_with_followup<C: ApiClient>(
+    client: &C,
+    agent_output: &str,
+    model: &str,
+) -> Result<EvaluationScores> {
+    use crate::api::{ContentBlock, Message, MessagesRequest};
+
+    let request = MessagesRequest {
+        model: model.to_string(),
+        max_tokens: 1024,
+        system: Some(
+            "You extract evaluation scores from text. Output ONLY a JSON object, nothing else."
+                .to_string(),
+        ),
+        messages: vec![Message {
+            role: "user".to_string(),
+            content: vec![ContentBlock::Text {
+                text: format!(
+                    r#"Extract the evaluation scores from the following agent output and return ONLY a JSON object with these exact fields:
+- implementation_score (number 0.0-1.0)
+- quality_score (number 0.0-1.0)
+- usefulness_score (number 0.0-1.0)
+- mission_score (number 0.0-1.0)
+- comparison ("better", "same", or "worse")
+- feedback (string with the evaluation summary)
+
+If the agent did not provide explicit scores, infer reasonable scores from its commentary.
+
+Agent output:
+{agent_output}"#
+                ),
+            }],
+        }],
+        tools: vec![],
+        stream: false,
+    };
+
+    let response = client
+        .send_messages(&request)
+        .await
+        .map_err(|e| anyhow::anyhow!("follow-up extraction API call failed: {e}"))?;
+
+    let text = response.text();
+
+    let json_str =
+        extract_json_block(&text).context("follow-up extraction did not produce valid JSON")?;
+
+    let raw: serde_json::Value =
+        serde_json::from_str(&json_str).context("failed to parse follow-up extraction JSON")?;
+
+    let implementation_score = raw["implementation_score"]
+        .as_f64()
+        .context("missing implementation_score in follow-up")? as f32;
+    let quality_score = raw["quality_score"]
+        .as_f64()
+        .context("missing quality_score in follow-up")? as f32;
+    let usefulness_score = raw["usefulness_score"]
+        .as_f64()
+        .context("missing usefulness_score in follow-up")? as f32;
+    let mission_score = raw["mission_score"]
+        .as_f64()
+        .context("missing mission_score in follow-up")? as f32;
+
+    let comparison_str = raw["comparison"]
+        .as_str()
+        .context("missing comparison in follow-up")?;
+    let comparison = match comparison_str {
+        "better" => Comparison::Better,
+        "worse" => Comparison::Worse,
+        _ => Comparison::Same,
+    };
+
+    let feedback = raw["feedback"].as_str().unwrap_or("").to_string();
+
+    let aggregate_score =
+        (implementation_score + quality_score + usefulness_score + mission_score) / 4.0;
+
+    Ok(EvaluationScores {
+        implementation_score,
+        quality_score,
+        usefulness_score,
+        mission_score,
+        aggregate_score,
+        feedback,
+        comparison,
     })
 }
 
@@ -75,9 +180,15 @@ fn build_system_prompt(persona: &UserPersona) -> String {
 
 Your mission: {mission}
 
-You evaluate code changes across a 4-level evaluation pyramid. You MUST explore the code using the provided tools (bash, file_read) before scoring.
+You evaluate code changes across a 4-level evaluation pyramid.
 
-After your evaluation, you MUST output a JSON block with exactly this format:
+IMPORTANT: Be efficient with your turns. The diff is provided to you directly.
+- Use at most 2-3 tool calls to spot-check key files if needed.
+- Do NOT exhaustively explore the entire codebase.
+- Focus on evaluating the diff provided, not re-discovering the project structure.
+- You MUST output your JSON evaluation within your FINAL response.
+
+Your FINAL message MUST end with a JSON block in exactly this format:
 
 ```json
 {{
@@ -229,6 +340,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use crate::budget::BudgetConfig;
+    use crate::api::MessagesResponse;
     use crate::loop_engine::testing::{mock_text_response, MockApiClient};
 
     fn test_persona() -> UserPersona {
@@ -452,6 +564,48 @@ mod tests {
 
         // No JSON
         assert_eq!(extract_json_block("no json here"), None);
+    }
+
+    #[tokio::test]
+    async fn test_run_simulated_user_followup_extraction() {
+        // First response: agent uses tools and gives a text summary without JSON
+        let tool_use_response = MessagesResponse {
+            id: "msg_1".to_string(),
+            content: vec![crate::api::ContentBlock::Text {
+                text: "I've reviewed the code changes thoroughly. The implementation looks solid with good test coverage. The code quality is high and it aligns well with the project mission. Overall this is a clear improvement.".to_string(),
+            }],
+            stop_reason: Some("end_turn".to_string()),
+            usage: crate::api::Usage {
+                input_tokens: 500,
+                output_tokens: 100,
+            },
+        };
+
+        // Second response: the follow-up extraction call returns clean JSON
+        let extraction_response = mock_text_response(
+            r#"{"implementation_score": 0.9, "quality_score": 0.85, "usefulness_score": 0.8, "mission_score": 0.75, "comparison": "better", "feedback": "Solid improvement with good test coverage."}"#,
+        );
+
+        let client = MockApiClient::new(vec![tool_use_response, extraction_response]);
+        let persona = test_persona();
+        let worktree = PathBuf::from("/tmp");
+
+        let output = run_simulated_user(
+            client,
+            &persona,
+            &worktree,
+            "+fn handle_error() {}",
+            BudgetConfig::unlimited(),
+            "claude-sonnet-4-5-20250929",
+        )
+        .await
+        .unwrap();
+
+        assert!((output.scores.implementation_score - 0.9).abs() < f32::EPSILON);
+        assert!((output.scores.quality_score - 0.85).abs() < f32::EPSILON);
+        assert!((output.scores.usefulness_score - 0.8).abs() < f32::EPSILON);
+        assert!((output.scores.mission_score - 0.75).abs() < f32::EPSILON);
+        assert!(matches!(output.scores.comparison, Comparison::Better));
     }
 
     #[test]

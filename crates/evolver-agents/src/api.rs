@@ -260,26 +260,57 @@ impl AnthropicClient {
 
     pub async fn send_messages(&self, request: &MessagesRequest) -> Result<MessagesResponse> {
         let url = format!("{}/v1/messages", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .headers(self.headers())
-            .json(request)
-            .send()
-            .await?;
+        let max_retries = 5;
+        let mut attempt = 0;
 
-        let status = response.status();
-        if !status.is_success() {
+        loop {
+            attempt += 1;
+            let response = self
+                .client
+                .post(&url)
+                .headers(self.headers())
+                .json(request)
+                .send()
+                .await?;
+
+            let status = response.status();
+            if status.is_success() {
+                let body = response.text().await?;
+                let parsed: MessagesResponse = serde_json::from_str(&body)?;
+                return Ok(parsed);
+            }
+
+            let status_code = status.as_u16();
+
+            // Retry on 429 (rate limit) and 529 (overloaded)
+            if (status_code == 429 || status_code == 529) && attempt <= max_retries {
+                // Parse retry-after header, default to exponential backoff
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or_else(|| {
+                        // Exponential backoff: 15, 30, 60, 120, 240 seconds
+                        15u64 * (1 << (attempt - 1))
+                    });
+
+                tracing::warn!(
+                    status = status_code,
+                    attempt = attempt,
+                    retry_after_secs = retry_after,
+                    "Rate limited, retrying after backoff"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
+                continue;
+            }
+
             let body = response.text().await.unwrap_or_default();
             return Err(ApiError::ApiResponse {
-                status: status.as_u16(),
+                status: status_code,
                 message: body,
             });
         }
-
-        let body = response.text().await?;
-        let parsed: MessagesResponse = serde_json::from_str(&body)?;
-        Ok(parsed)
     }
 
     pub async fn send_messages_stream(

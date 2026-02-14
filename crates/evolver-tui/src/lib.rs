@@ -3,6 +3,8 @@ pub mod client;
 pub mod views;
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::{
@@ -10,11 +12,13 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use futures::StreamExt;
 use ratatui::prelude::CrosstermBackend;
 use ratatui::Terminal;
+use tokio::sync::mpsc;
 
-use app::{App, AppCommand, View};
-use client::DaemonClient;
+use app::{ActivityEvent, App, AppCommand, EventLevel, View};
+use client::{DaemonClient, StatusResponse};
 
 /// Run the TUI application against the given daemon URL.
 ///
@@ -30,9 +34,16 @@ pub async fn run(daemon_url: &str) -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    // WebSocket activity channel + connection flag
+    let (ws_tx, ws_rx) = mpsc::unbounded_channel::<ActivityEvent>();
+    let ws_connected = Arc::new(AtomicBool::new(false));
+
+    // Spawn WebSocket listener
+    spawn_ws_listener(daemon_url, ws_tx, ws_connected.clone());
+
     // Run the main application loop.
     let mut app = App::new();
-    let result = run_loop(&mut terminal, &mut app, &client).await;
+    let result = run_loop(&mut terminal, &mut app, &client, ws_rx, ws_connected).await;
 
     // Restore the terminal regardless of outcome.
     disable_raw_mode()?;
@@ -46,15 +57,224 @@ pub async fn run(daemon_url: &str) -> anyhow::Result<()> {
     result
 }
 
+/// Parse a DaemonEvent JSON string into a human-readable ActivityEvent.
+fn parse_daemon_event(json: &str) -> Option<ActivityEvent> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+
+    // DaemonEvent is a Rust enum serialized by serde — it may be a string or an object.
+    if let Some(s) = val.as_str() {
+        // Simple variant like "PhaseChanged" won't appear — serde serializes with data
+        return Some(ActivityEvent {
+            timestamp: now,
+            message: s.to_string(),
+            level: EventLevel::Info,
+        });
+    }
+
+    // Object variant: { "PhaseChanged": "Idle" } or { "WorkerStarted": { ... } } etc.
+    if let Some(obj) = val.as_object() {
+        if let Some(phase) = obj.get("PhaseChanged") {
+            return Some(ActivityEvent {
+                timestamp: now,
+                message: format!("Phase changed to {}", phase.as_str().unwrap_or("?")),
+                level: EventLevel::Info,
+            });
+        }
+        if let Some(worker) = obj.get("WorkerStarted") {
+            let title = worker.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+            let pool = worker.get("pool").and_then(|v| v.as_str()).unwrap_or("?");
+            return Some(ActivityEvent {
+                timestamp: now,
+                message: format!("Worker started: {} ({})", title, pool),
+                level: EventLevel::Info,
+            });
+        }
+        if let Some(wc) = obj.get("WorkerCompleted") {
+            let idea_id = wc.get("idea_id").and_then(|v| v.as_str()).unwrap_or("?");
+            let short_id = if idea_id.len() > 8 { &idea_id[..8] } else { idea_id };
+            let success = wc.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            let (msg, level) = if success {
+                (format!("Worker completed {} successfully", short_id), EventLevel::Success)
+            } else {
+                (format!("Worker failed on {}", short_id), EventLevel::Error)
+            };
+            return Some(ActivityEvent { timestamp: now, message: msg, level });
+        }
+        if let Some(gc) = obj.get("GenerationCompleted") {
+            let gen = gc.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+            let s = gc.get("successes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let f = gc.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
+            return Some(ActivityEvent {
+                timestamp: now,
+                message: format!("Generation {} completed: {} successes, {} failures", gen, s, f),
+                level: EventLevel::Success,
+            });
+        }
+        if let Some(ig) = obj.get("IdeaGenerated") {
+            let title = ig.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+            return Some(ActivityEvent {
+                timestamp: now,
+                message: format!("New idea: {}", title),
+                level: EventLevel::Info,
+            });
+        }
+        if let Some(err) = obj.get("Error") {
+            let msg = err.as_str().unwrap_or("unknown error");
+            return Some(ActivityEvent {
+                timestamp: now,
+                message: format!("Error: {}", msg),
+                level: EventLevel::Error,
+            });
+        }
+    }
+
+    None
+}
+
+/// Spawn a background task that connects to the daemon WebSocket,
+/// parses events, and sends them via the mpsc channel.
+fn spawn_ws_listener(
+    daemon_url: &str,
+    tx: mpsc::UnboundedSender<ActivityEvent>,
+    connected: Arc<AtomicBool>,
+) {
+    // Convert http:// to ws://
+    let ws_url = daemon_url
+        .replace("http://", "ws://")
+        .replace("https://", "wss://");
+    let ws_url = format!("{}/ws", ws_url.trim_end_matches('/'));
+
+    tokio::spawn(async move {
+        loop {
+            match tokio_tungstenite::connect_async(&ws_url).await {
+                Ok((ws_stream, _)) => {
+                    connected.store(true, Ordering::Relaxed);
+                    let (_write, mut read) = ws_stream.split();
+
+                    while let Some(msg) = read.next().await {
+                        match msg {
+                            Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
+                                if let Some(event) = parse_daemon_event(&text) {
+                                    if tx.send(event).is_err() {
+                                        return; // receiver dropped
+                                    }
+                                }
+                            }
+                            Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => break,
+                            Err(_) => break,
+                            _ => {}
+                        }
+                    }
+
+                    connected.store(false, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    connected.store(false, Ordering::Relaxed);
+                }
+            }
+
+            // Wait before reconnecting
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
+/// Data returned from the background HTTP polling task.
+enum PollResult {
+    Status(Option<StatusResponse>),
+    Ideas(Vec<serde_json::Value>),
+    Agents(Vec<serde_json::Value>),
+    History(String),
+    Failures(Vec<serde_json::Value>),
+}
+
+/// Spawn a background task that periodically polls the daemon HTTP API
+/// and sends results via the channel. This never blocks the main loop.
+fn spawn_http_poller(
+    client: DaemonClient,
+    tx: mpsc::UnboundedSender<PollResult>,
+    current_view: Arc<std::sync::atomic::AtomicU8>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+
+            // Always poll status
+            let status_result = client.get_status().await.ok();
+            if tx.send(PollResult::Status(status_result)).is_err() {
+                return; // receiver dropped
+            }
+
+            // View-specific data
+            let view = current_view.load(Ordering::Relaxed);
+            match view {
+                3 => { // Ideas
+                    if let Ok(ideas) = client.list_ideas().await {
+                        let _ = tx.send(PollResult::Ideas(ideas));
+                    }
+                }
+                4 => { // Registry
+                    if let Ok(agents) = client.list_agents().await {
+                        let _ = tx.send(PollResult::Agents(agents));
+                    }
+                }
+                5 => { // History
+                    if let Ok(text) = client.get_history("md").await {
+                        let _ = tx.send(PollResult::History(text));
+                    }
+                }
+                6 => { // Failures
+                    if let Ok(failures) = client.get_failures().await {
+                        let _ = tx.send(PollResult::Failures(failures));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Spawn a dedicated OS thread that reads terminal events and sends them
+/// through an mpsc channel. This avoids all crossterm threading issues —
+/// poll() and read() both happen on the same thread.
+fn spawn_terminal_reader(tx: mpsc::UnboundedSender<Event>) {
+    std::thread::spawn(move || {
+        loop {
+            // Block up to 50ms waiting for an event
+            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if let Ok(evt) = event::read() {
+                    if tx.send(evt).is_err() {
+                        return; // receiver dropped, TUI shutting down
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// The main event loop: poll terminal events and daemon status on each tick.
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     client: &DaemonClient,
+    mut ws_rx: mpsc::UnboundedReceiver<ActivityEvent>,
+    ws_connected: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
+    // Spawn background HTTP poller
+    let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<PollResult>();
+    let current_view = Arc::new(std::sync::atomic::AtomicU8::new(app.current_view.as_u8()));
+    spawn_http_poller(client.clone(), poll_tx, current_view.clone());
+
+    // Spawn dedicated terminal event reader thread
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
+    spawn_terminal_reader(term_tx);
 
     loop {
+        // Update the current view for the poller
+        current_view.store(app.current_view.as_u8(), Ordering::Relaxed);
+
         // Draw
         terminal.draw(|f| {
             match app.current_view {
@@ -67,55 +287,48 @@ async fn run_loop(
                 View::Research => views::research::render(f, app),
                 View::MergeQueue => views::merge_queue::render(f, app),
             }
+
+            // Help overlay on top of any view
+            if app.help_visible {
+                views::help::render_help_overlay(f);
+            }
         })?;
 
-        // Use tokio::select to handle both terminal events and daemon polling
+        // All branches are non-blocking — keyboard events are never starved
         tokio::select! {
-            _ = poll_interval.tick() => {
-                // Poll daemon status (always)
-                if let Ok(status) = client.get_status().await {
-                    app.status = Some(status);
-                }
-
-                // Fetch view-specific data based on current view
-                match app.current_view {
-                    View::Ideas => {
-                        if let Ok(ideas) = client.list_ideas().await {
-                            app.ideas = ideas;
+            Some(evt) = term_rx.recv() => {
+                if let Event::Key(key) = evt {
+                    // Only handle Press events — ignore Release/Repeat to avoid
+                    // double-firing (e.g. '?' toggling help on then immediately off).
+                    if key.kind != crossterm::event::KeyEventKind::Press {
+                        continue;
+                    }
+                    if let Some(cmd) = app.handle_key(key) {
+                        match cmd {
+                            AppCommand::Run => { let _ = client.send_run().await; }
+                            AppCommand::Pause => { let _ = client.send_pause().await; }
+                            AppCommand::Stop => { let _ = client.send_stop().await; }
                         }
                     }
-                    View::Registry => {
-                        if let Ok(agents) = client.list_agents().await {
-                            app.agents = agents;
-                        }
-                    }
-                    View::History => {
-                        if let Ok(text) = client.get_history("md").await {
-                            app.history_text = text;
-                        }
-                    }
-                    View::Failures => {
-                        if let Ok(failures) = client.get_failures().await {
-                            app.failures = failures;
-                        }
-                    }
-                    _ => {}
                 }
             }
-            ready = tokio::task::spawn_blocking(|| {
-                event::poll(Duration::from_millis(50)).unwrap_or(false)
-            }) => {
-                if ready.unwrap_or(false) {
-                    if let Event::Key(key) = event::read()? {
-                        if let Some(cmd) = app.handle_key(key) {
-                            match cmd {
-                                AppCommand::Run => { let _ = client.send_run().await; }
-                                AppCommand::Pause => { let _ = client.send_pause().await; }
-                                AppCommand::Stop => { let _ = client.send_stop().await; }
-                            }
-                        }
+            Some(result) = poll_rx.recv() => {
+                match result {
+                    PollResult::Status(Some(status)) => {
+                        app.connection_ok = true;
+                        app.status = Some(status);
                     }
+                    PollResult::Status(None) => {
+                        app.connection_ok = ws_connected.load(Ordering::Relaxed);
+                    }
+                    PollResult::Ideas(ideas) => { app.ideas = ideas; }
+                    PollResult::Agents(agents) => { app.agents = agents; }
+                    PollResult::History(text) => { app.history_text = text; }
+                    PollResult::Failures(failures) => { app.failures = failures; }
                 }
+            }
+            Some(event) = ws_rx.recv() => {
+                app.push_activity(event);
             }
         }
 

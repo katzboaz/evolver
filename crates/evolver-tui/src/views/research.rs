@@ -28,7 +28,7 @@ pub fn render(f: &mut Frame, _app: &App) {
 
     // Content - informational message
     let content = Paragraph::new(
-        " No data available\n\n Research data is available during active runs.\n Findings are collected in real time as research agents analyze the codebase."
+        " No research data \u{2014} research data will appear during the Discovery phase"
     )
     .style(Style::default().fg(Color::DarkGray))
     .block(
@@ -78,7 +78,7 @@ mod tests {
         app.status = Some(crate::client::StatusResponse {
             phase: "research".to_string(),
             generation: 7,
-            active_workers: 2,
+            active_workers: vec![],
             is_running: true,
             ..Default::default()
         });

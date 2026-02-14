@@ -116,7 +116,7 @@ impl Default for DiscoveryConfig {
                 max_turns: 15,
                 ..BudgetConfig::default()
             },
-            model: "claude-sonnet-4-5-20250514".to_string(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
         }
     }
 }

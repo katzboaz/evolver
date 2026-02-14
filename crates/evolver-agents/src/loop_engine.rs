@@ -295,8 +295,9 @@ pub mod testing {
     use super::*;
 
     /// A mock API client that returns pre-configured responses in order.
+    #[derive(Clone)]
     pub struct MockApiClient {
-        responses: std::sync::Mutex<Vec<MessagesResponse>>,
+        responses: std::sync::Arc<std::sync::Mutex<Vec<MessagesResponse>>>,
         repeating: Option<MessagesResponse>,
     }
 
@@ -306,14 +307,14 @@ pub mod testing {
             let mut reversed = responses;
             reversed.reverse();
             Self {
-                responses: std::sync::Mutex::new(reversed),
+                responses: std::sync::Arc::new(std::sync::Mutex::new(reversed)),
                 repeating: None,
             }
         }
 
         pub fn new_repeating(response: MessagesResponse) -> Self {
             Self {
-                responses: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 repeating: Some(response),
             }
         }

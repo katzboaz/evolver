@@ -67,7 +67,7 @@ pub struct ValidationConfig {
 }
 
 fn default_concurrency() -> u32 { 4 }
-fn default_model() -> String { "claude-opus-4-5-20250929".to_string() }
+fn default_model() -> String { "claude-sonnet-4-5-20250929".to_string() }
 fn default_worker_timeout() -> u32 { 30 }
 fn default_max_cost() -> f64 { 5.0 }
 fn default_ratio() -> (u32, u32) { (70, 30) }

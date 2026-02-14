@@ -4,9 +4,20 @@ use anyhow::Result;
 use serde::Deserialize;
 
 /// HTTP client for communicating with the evolver daemon API.
+#[derive(Clone)]
 pub struct DaemonClient {
     base_url: String,
     client: reqwest::Client,
+}
+
+/// Info about a single active worker, matching the daemon's `ActiveWorkerResponse`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ActiveWorkerInfo {
+    pub idea_id: String,
+    pub title: String,
+    pub progress: f32,
+    pub pool: String,
+    pub started_at: String,
 }
 
 /// Response from the daemon's `/status` endpoint.
@@ -14,14 +25,25 @@ pub struct DaemonClient {
 pub struct StatusResponse {
     pub phase: String,
     pub generation: u32,
-    pub active_workers: usize,
+    pub active_workers: Vec<ActiveWorkerInfo>,
     pub is_running: bool,
+    #[serde(default)]
+    pub is_paused: bool,
+    #[serde(default)]
+    pub started_at: Option<String>,
     #[serde(default)]
     pub total_ideas_merged: u32,
     #[serde(default)]
     pub total_ideas_failed: u32,
     #[serde(default)]
     pub total_cost_usd: f64,
+}
+
+impl StatusResponse {
+    /// Convenience: number of active workers.
+    pub fn worker_count(&self) -> usize {
+        self.active_workers.len()
+    }
 }
 
 /// Response from command endpoints (`/run`, `/stop`, `/pause`, `/resume`).
@@ -39,8 +61,8 @@ impl DaemonClient {
     /// The `base_url` should be something like `http://127.0.0.1:3000`.
     pub fn new(base_url: &str) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(2))
+            .connect_timeout(Duration::from_secs(1))
             .build()
             .unwrap_or_default();
         Self {

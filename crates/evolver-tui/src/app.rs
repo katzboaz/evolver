@@ -1,9 +1,28 @@
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::client::StatusResponse;
 
-/// Available views in the TUI.
+/// Severity level for activity log events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// A single event in the activity log.
+#[derive(Debug, Clone)]
+pub struct ActivityEvent {
+    pub timestamp: String,
+    pub message: String,
+    pub level: EventLevel,
+}
+
+/// Available views in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum View {
     Dashboard,
     WorkerDetail,
@@ -13,6 +32,22 @@ pub enum View {
     Failures,
     Research,
     MergeQueue,
+}
+
+impl View {
+    /// Numeric tag used by the background HTTP poller (via AtomicU8).
+    pub fn as_u8(self) -> u8 {
+        match self {
+            View::Dashboard => 1,
+            View::WorkerDetail => 2,
+            View::Ideas => 3,
+            View::Registry => 4,
+            View::History => 5,
+            View::Failures => 6,
+            View::Research => 7,
+            View::MergeQueue => 8,
+        }
+    }
 }
 
 /// Commands that can be dispatched to the daemon.
@@ -37,8 +72,12 @@ pub struct App {
     pub command_input: String,
     /// True when '?' help overlay is shown.
     pub help_visible: bool,
-    /// Scroll offset for scrollable views.
-    pub scroll_offset: usize,
+    /// Per-view scroll offsets.
+    scroll_offsets: HashMap<View, usize>,
+    /// Whether the daemon connection is healthy.
+    pub connection_ok: bool,
+    /// Activity log (ring buffer, max 200 events).
+    pub activity_log: Vec<ActivityEvent>,
     /// Ideas fetched from the daemon.
     pub ideas: Vec<serde_json::Value>,
     /// Agents fetched from the daemon registry.
@@ -59,7 +98,9 @@ impl App {
             command_mode: false,
             command_input: String::new(),
             help_visible: false,
-            scroll_offset: 0,
+            scroll_offsets: HashMap::new(),
+            connection_ok: false,
+            activity_log: Vec::new(),
             ideas: Vec::new(),
             agents: Vec::new(),
             history_text: String::new(),
@@ -67,11 +108,22 @@ impl App {
         }
     }
 
-    /// Switch to a different view.
+    /// Get the scroll offset for the current view.
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll_offsets.get(&self.current_view).copied().unwrap_or(0)
+    }
+
+    /// Push an activity event, keeping the buffer at 200 max.
+    pub fn push_activity(&mut self, event: ActivityEvent) {
+        self.activity_log.push(event);
+        if self.activity_log.len() > 200 {
+            self.activity_log.remove(0);
+        }
+    }
+
+    /// Switch to a different view (preserves per-view scroll position).
     pub fn switch_view(&mut self, view: View) {
         self.current_view = view;
-        // Reset scroll when switching views
-        self.scroll_offset = 0;
     }
 
     /// Cycle to the next view (Tab behavior).
@@ -108,12 +160,14 @@ impl App {
 
     /// Scroll up by one line (vim 'k').
     pub fn scroll_up(&mut self) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        let offset = self.scroll_offsets.entry(self.current_view).or_insert(0);
+        *offset = offset.saturating_sub(1);
     }
 
     /// Scroll down by one line (vim 'j').
     pub fn scroll_down(&mut self) {
-        self.scroll_offset = self.scroll_offset.saturating_add(1);
+        let offset = self.scroll_offsets.entry(self.current_view).or_insert(0);
+        *offset = offset.saturating_add(1);
     }
 
     /// Execute the current command and clear command mode.
@@ -214,16 +268,24 @@ impl App {
                 // Alternative for Shift+Tab on some terminals
                 self.prev_view();
             }
-            KeyCode::Char('j') => self.scroll_down(),
-            KeyCode::Char('k') => self.scroll_up(),
-            KeyCode::Char('g') => {
-                // Jump to top
-                self.scroll_offset = 0;
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(),
+            KeyCode::Left => self.prev_view(),
+            KeyCode::Right => self.next_view(),
+            KeyCode::PageDown => {
+                for _ in 0..10 { self.scroll_down(); }
             }
-            KeyCode::Char('G') => {
+            KeyCode::PageUp => {
+                for _ in 0..10 { self.scroll_up(); }
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                // Jump to top
+                self.scroll_offsets.insert(self.current_view, 0);
+            }
+            KeyCode::End | KeyCode::Char('G') => {
                 // Jump to bottom — use a large-but-safe value; views clamp
                 // against their actual content length.
-                self.scroll_offset = 100_000;
+                self.scroll_offsets.insert(self.current_view, 100_000);
             }
             KeyCode::Char('?') => {
                 // Toggle help
@@ -487,54 +549,53 @@ mod tests {
     #[test]
     fn test_vim_j_scrolls_down() {
         let mut app = App::new();
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
 
         app.handle_key(char_key('j'));
-        assert_eq!(app.scroll_offset, 1);
+        assert_eq!(app.scroll_offset(), 1);
 
         app.handle_key(char_key('j'));
-        assert_eq!(app.scroll_offset, 2);
+        assert_eq!(app.scroll_offset(), 2);
 
         app.handle_key(char_key('j'));
-        assert_eq!(app.scroll_offset, 3);
+        assert_eq!(app.scroll_offset(), 3);
     }
 
     #[test]
     fn test_vim_k_scrolls_up() {
         let mut app = App::new();
-        app.scroll_offset = 5;
+        for _ in 0..5 { app.scroll_down(); }
 
         app.handle_key(char_key('k'));
-        assert_eq!(app.scroll_offset, 4);
+        assert_eq!(app.scroll_offset(), 4);
 
         app.handle_key(char_key('k'));
-        assert_eq!(app.scroll_offset, 3);
+        assert_eq!(app.scroll_offset(), 3);
 
-        // Should not go below 0
-        app.scroll_offset = 1;
-        app.handle_key(char_key('k'));
-        assert_eq!(app.scroll_offset, 0);
+        // Scroll down to 1, then back to 0
+        for _ in 0..3 { app.scroll_up(); }
+        assert_eq!(app.scroll_offset(), 0);
 
         app.handle_key(char_key('k'));
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
     }
 
     #[test]
     fn test_g_jumps_to_top() {
         let mut app = App::new();
-        app.scroll_offset = 100;
+        for _ in 0..100 { app.scroll_down(); }
 
         app.handle_key(char_key('g'));
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
     }
 
     #[test]
     fn test_capital_g_jumps_to_bottom() {
         let mut app = App::new();
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
 
         app.handle_key(char_key('G'));
-        assert_eq!(app.scroll_offset, 100_000);
+        assert_eq!(app.scroll_offset(), 100_000);
     }
 
     #[test]
@@ -721,22 +782,30 @@ mod tests {
     }
 
     #[test]
-    fn test_view_switch_resets_scroll() {
+    fn test_view_switch_preserves_scroll() {
         let mut app = App::new();
-        app.scroll_offset = 50;
+        // Scroll in Dashboard
+        for _ in 0..50 { app.scroll_down(); }
+        assert_eq!(app.scroll_offset(), 50);
 
+        // Switch to Ideas — Ideas should start at 0
         app.switch_view(View::Ideas);
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
         assert_eq!(app.current_view, View::Ideas);
+
+        // Switch back to Dashboard — scroll should be preserved
+        app.switch_view(View::Dashboard);
+        assert_eq!(app.scroll_offset(), 50);
     }
 
     #[test]
-    fn test_tab_navigation_resets_scroll() {
+    fn test_tab_navigation_preserves_scroll() {
         let mut app = App::new();
-        app.scroll_offset = 100;
+        for _ in 0..100 { app.scroll_down(); }
 
         app.handle_key(tab_key());
-        assert_eq!(app.scroll_offset, 0);
+        // New view has its own offset (0)
+        assert_eq!(app.scroll_offset(), 0);
         assert_eq!(app.current_view, View::WorkerDetail);
     }
 
@@ -754,11 +823,11 @@ mod tests {
 
         // Test scroll_down
         app.scroll_down();
-        assert_eq!(app.scroll_offset, 1);
+        assert_eq!(app.scroll_offset(), 1);
 
         // Test scroll_up
         app.scroll_up();
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
     }
 
     #[test]
@@ -770,7 +839,9 @@ mod tests {
         assert!(!app.command_mode);
         assert!(app.command_input.is_empty());
         assert!(!app.help_visible);
-        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scroll_offset(), 0);
+        assert!(!app.connection_ok);
+        assert!(app.activity_log.is_empty());
         assert!(app.ideas.is_empty());
         assert!(app.agents.is_empty());
         assert!(app.history_text.is_empty());
@@ -810,6 +881,69 @@ mod tests {
         assert_eq!(app.handle_key(char_key('1')), None);
         assert_eq!(app.handle_key(tab_key()), None);
         assert_eq!(app.handle_key(char_key('?')), None);
+    }
+
+    #[test]
+    fn test_arrow_down_scrolls_down() {
+        let mut app = App::new();
+        assert_eq!(app.scroll_offset(), 0);
+        app.handle_key(special_key(KeyCode::Down));
+        assert_eq!(app.scroll_offset(), 1);
+        app.handle_key(special_key(KeyCode::Down));
+        assert_eq!(app.scroll_offset(), 2);
+    }
+
+    #[test]
+    fn test_arrow_up_scrolls_up() {
+        let mut app = App::new();
+        for _ in 0..5 { app.scroll_down(); }
+        app.handle_key(special_key(KeyCode::Up));
+        assert_eq!(app.scroll_offset(), 4);
+    }
+
+    #[test]
+    fn test_arrow_left_prev_view() {
+        let mut app = App::new();
+        app.switch_view(View::Ideas);
+        app.handle_key(special_key(KeyCode::Left));
+        assert_eq!(app.current_view, View::WorkerDetail);
+    }
+
+    #[test]
+    fn test_arrow_right_next_view() {
+        let mut app = App::new();
+        app.handle_key(special_key(KeyCode::Right));
+        assert_eq!(app.current_view, View::WorkerDetail);
+    }
+
+    #[test]
+    fn test_page_down_scrolls_by_10() {
+        let mut app = App::new();
+        app.handle_key(special_key(KeyCode::PageDown));
+        assert_eq!(app.scroll_offset(), 10);
+    }
+
+    #[test]
+    fn test_page_up_scrolls_by_10() {
+        let mut app = App::new();
+        for _ in 0..15 { app.scroll_down(); }
+        app.handle_key(special_key(KeyCode::PageUp));
+        assert_eq!(app.scroll_offset(), 5);
+    }
+
+    #[test]
+    fn test_home_jumps_to_top() {
+        let mut app = App::new();
+        for _ in 0..50 { app.scroll_down(); }
+        app.handle_key(special_key(KeyCode::Home));
+        assert_eq!(app.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn test_end_jumps_to_bottom() {
+        let mut app = App::new();
+        app.handle_key(special_key(KeyCode::End));
+        assert_eq!(app.scroll_offset(), 100_000);
     }
 
     #[test]

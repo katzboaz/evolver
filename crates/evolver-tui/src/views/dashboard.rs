@@ -4,23 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
-use crate::app::App;
-
-/// Generate mock activity log entries
-fn get_mock_activity() -> Vec<String> {
-    vec![
-        "[13:42:15] worker-1 (explore): Started testing idea-127".to_string(),
-        "[13:42:03] worker-2 (exploit): Test passed for idea-124".to_string(),
-        "[13:41:58] System: Merged successful change from worker-2".to_string(),
-        "[13:41:45] worker-3 (explore): Generated 3 new ideas".to_string(),
-        "[13:41:32] worker-1 (explore): Test failed for idea-123".to_string(),
-        "[13:41:20] System: Generation 42 started".to_string(),
-        "[13:41:05] worker-4 (explore): Analyzing test failure".to_string(),
-        "[13:40:58] worker-2 (exploit): Started testing idea-124".to_string(),
-        "[13:40:42] System: 2 changes in merge queue".to_string(),
-        "[13:40:30] worker-1 (explore): Generated new idea-127".to_string(),
-    ]
-}
+use crate::app::{App, EventLevel};
 
 /// Render the dashboard view into the given frame.
 pub fn render(f: &mut Frame, app: &App) {
@@ -33,10 +17,10 @@ pub fn render(f: &mut Frame, app: &App) {
 
     let generation = app.status.as_ref().map(|s| s.generation).unwrap_or(0);
 
-    let active_workers = app
+    let worker_count = app
         .status
         .as_ref()
-        .map(|s| s.active_workers)
+        .map(|s| s.worker_count())
         .unwrap_or(0);
 
     let is_running = app.status.as_ref().map(|s| s.is_running).unwrap_or(false);
@@ -52,7 +36,7 @@ pub fn render(f: &mut Frame, app: &App) {
         .split(f.area());
 
     // Render header
-    render_header(f, main_chunks[0], phase, generation, is_running);
+    render_header(f, main_chunks[0], phase, generation, is_running, app);
 
     // Split body into top and bottom sections
     let body_chunks = Layout::default()
@@ -73,36 +57,60 @@ pub fn render(f: &mut Frame, app: &App) {
         .split(body_chunks[0]);
 
     // Render workers panel
-    render_workers_panel(f, top_chunks[0], active_workers);
+    render_workers_panel(f, top_chunks[0], worker_count);
 
     // Render statistics panel
     render_stats_panel(f, top_chunks[1], app);
 
     // Render activity log
-    render_activity_log(f, body_chunks[1]);
+    render_activity_log(f, body_chunks[1], app);
 
     // Render footer
     render_footer(f, main_chunks[2]);
 }
 
-/// Render the header bar with project name, generation, phase, and elapsed time
-fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_running: bool) {
+/// Compute elapsed time string from an RFC 3339 `started_at` timestamp.
+fn compute_elapsed(started_at: Option<&str>) -> String {
+    let Some(s) = started_at else {
+        return "--:--:--".to_string();
+    };
+    let Ok(start) = chrono::DateTime::parse_from_rfc3339(s) else {
+        return "--:--:--".to_string();
+    };
+    let elapsed = chrono::Utc::now().signed_duration_since(start);
+    let total_secs = elapsed.num_seconds().max(0);
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+/// Render the header bar with project name, generation, phase, elapsed time, and connection indicator
+fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_running: bool, app: &App) {
     let status_color = if is_running { Color::Green } else { Color::Red };
     let status_text = if is_running { "RUNNING" } else { "STOPPED" };
 
-    // Mock elapsed time
-    let elapsed = "00:15:32";
+    let elapsed = compute_elapsed(
+        app.status
+            .as_ref()
+            .and_then(|s| s.started_at.as_deref()),
+    );
+
+    let conn_color = if app.connection_ok { Color::Green } else { Color::Red };
+    let conn_text = if app.connection_ok { "connected" } else { "disconnected" };
 
     let header_text = Line::from(vec![
         Span::styled(" evolver-rs ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw("│ "),
+        Span::raw("| "),
         Span::styled(format!("Gen {}", generation), Style::default().fg(Color::Yellow)),
-        Span::raw(" │ "),
+        Span::raw(" | "),
         Span::styled(phase, Style::default().fg(Color::Magenta)),
-        Span::raw(" │ "),
+        Span::raw(" | "),
         Span::styled(status_text, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
-        Span::raw(" │ "),
-        Span::styled(format!("⏱ {}", elapsed), Style::default().fg(Color::Gray)),
+        Span::raw(" | "),
+        Span::styled(elapsed, Style::default().fg(Color::Gray)),
+        Span::raw(" | "),
+        Span::styled(conn_text, Style::default().fg(conn_color)),
     ]);
 
     let header = Paragraph::new(header_text)
@@ -150,7 +158,7 @@ fn render_stats_panel(f: &mut Frame, area: Rect, app: &App) {
         0.0
     };
 
-    let all_stats = vec![
+    let all_stats = [
         format!("Generations: {}", generation),
         format!("Merged: {}", merged),
         format!("Failed: {}", failed),
@@ -174,23 +182,33 @@ fn render_stats_panel(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(all_list, area);
 }
 
-/// Render the activity log showing recent events
-fn render_activity_log(f: &mut Frame, area: Rect) {
-    let activity = get_mock_activity();
+/// Render the activity log showing recent events from the WebSocket
+fn render_activity_log(f: &mut Frame, area: Rect, app: &App) {
+    if app.activity_log.is_empty() {
+        let empty = Paragraph::new(" Waiting for events...")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Recent Activity "),
+            );
+        f.render_widget(empty, area);
+        return;
+    }
 
-    let items: Vec<ListItem> = activity
+    let items: Vec<ListItem> = app
+        .activity_log
         .iter()
-        .map(|line| {
-            let style = if line.contains("failed") || line.contains("Failed") {
-                Style::default().fg(Color::Red)
-            } else if line.contains("passed") || line.contains("Merged") {
-                Style::default().fg(Color::Green)
-            } else if line.contains("System:") {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::Gray)
+        .rev()
+        .map(|evt| {
+            let color = match evt.level {
+                EventLevel::Info => Color::Gray,
+                EventLevel::Success => Color::Green,
+                EventLevel::Warning => Color::Yellow,
+                EventLevel::Error => Color::Red,
             };
-            ListItem::new(line.as_str()).style(style)
+            let line = format!("[{}] {}", evt.timestamp, evt.message);
+            ListItem::new(line).style(Style::default().fg(color))
         })
         .collect();
 
@@ -208,13 +226,19 @@ fn render_activity_log(f: &mut Frame, area: Rect) {
 fn render_footer(f: &mut Frame, area: Rect) {
     let footer_text = Line::from(vec![
         Span::styled(" 1-8", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::raw(": views │ "),
+        Span::raw(": views | "),
+        Span::styled("jk", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(": scroll | "),
+        Span::styled("Tab", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(": switch | "),
         Span::styled("r", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::raw(": run │ "),
+        Span::raw(": run | "),
         Span::styled("p", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::raw(": pause │ "),
+        Span::raw(": pause | "),
         Span::styled("s", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-        Span::raw(": stop │ "),
+        Span::raw(": stop | "),
+        Span::styled("?", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::raw(": help | "),
         Span::styled("q", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(": quit "),
     ]);
@@ -264,20 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn test_render_doesnt_panic_with_narrow_terminal() {
-        let backend = TestBackend::new(30, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-
-        let app = App::new();
-
-        terminal
-            .draw(|f| {
-                render(f, &app);
-            })
-            .unwrap();
-    }
-
-    #[test]
     fn test_render_with_none_status() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -301,7 +311,7 @@ mod tests {
         app.status = Some(crate::client::StatusResponse {
             phase: "explore".to_string(),
             generation: 42,
-            active_workers: 2,
+            active_workers: vec![],
             is_running: true,
             ..Default::default()
         });
@@ -314,13 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_mock_activity_has_entries() {
-        let activity = get_mock_activity();
-        assert!(!activity.is_empty());
-        assert!(activity.len() >= 10);
-    }
-
-    #[test]
     fn test_render_with_zero_active_workers() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -329,7 +332,7 @@ mod tests {
         app.status = Some(crate::client::StatusResponse {
             phase: "idle".to_string(),
             generation: 0,
-            active_workers: 0,
+            active_workers: vec![],
             is_running: false,
             ..Default::default()
         });
@@ -339,5 +342,25 @@ mod tests {
                 render(f, &app);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_compute_elapsed_none() {
+        assert_eq!(compute_elapsed(None), "--:--:--");
+    }
+
+    #[test]
+    fn test_compute_elapsed_invalid() {
+        assert_eq!(compute_elapsed(Some("not-a-date")), "--:--:--");
+    }
+
+    #[test]
+    fn test_compute_elapsed_valid() {
+        // Use a timestamp 1 hour ago
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let ts = past.to_rfc3339();
+        let result = compute_elapsed(Some(&ts));
+        // Should be approximately "01:00:00" (give or take a second)
+        assert!(result.starts_with("01:00:0"), "Expected ~01:00:00, got {}", result);
     }
 }

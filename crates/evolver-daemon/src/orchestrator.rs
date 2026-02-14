@@ -374,7 +374,10 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             Box::new(GrepTool::new(project_path)),
         ];
 
-        let config = DiscoveryConfig::default();
+        let config = DiscoveryConfig {
+            model: self.config.general.model.clone(),
+            ..DiscoveryConfig::default()
+        };
 
         match run_discovery(self.client.clone(), tools, &config).await {
             Ok(output) => Ok(output.axes),
@@ -836,7 +839,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
         };
 
         let budget = AgentBudgetConfig {
-            max_turns: 10,
+            max_turns: 15,
             max_cost_usd: 1.0,
             ..AgentBudgetConfig::default()
         };

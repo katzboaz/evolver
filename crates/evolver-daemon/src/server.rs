@@ -44,11 +44,22 @@ pub struct AppState {
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
+struct ActiveWorkerResponse {
+    idea_id: String,
+    title: String,
+    progress: f32,
+    pool: String,
+    started_at: String,
+}
+
+#[derive(Serialize)]
 struct StatusResponse {
     phase: String,
     generation: u32,
-    active_workers: usize,
+    active_workers: Vec<ActiveWorkerResponse>,
     is_running: bool,
+    is_paused: bool,
+    started_at: Option<String>,
     total_ideas_merged: u32,
     total_ideas_failed: u32,
     total_cost_usd: f64,
@@ -94,11 +105,24 @@ pub fn router(state: AppState) -> Router {
 
 async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let daemon_state = state.state.read().await;
+    let workers: Vec<ActiveWorkerResponse> = daemon_state
+        .active_workers
+        .iter()
+        .map(|w| ActiveWorkerResponse {
+            idea_id: w.idea_id.clone(),
+            title: w.title.clone(),
+            progress: w.progress,
+            pool: w.pool.clone(),
+            started_at: w.started_at.to_rfc3339(),
+        })
+        .collect();
     Json(StatusResponse {
         phase: format!("{:?}", daemon_state.phase),
         generation: daemon_state.current_generation,
-        active_workers: daemon_state.active_workers.len(),
+        active_workers: workers,
         is_running: daemon_state.phase != evolver_core::types::Phase::Idle,
+        is_paused: daemon_state.is_paused,
+        started_at: daemon_state.started_at.map(|dt| dt.to_rfc3339()),
         total_ideas_merged: daemon_state.total_ideas_merged,
         total_ideas_failed: daemon_state.total_ideas_failed,
         total_cost_usd: daemon_state.total_cost_usd,
@@ -325,7 +349,9 @@ mod tests {
         let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["phase"], "Idle");
         assert_eq!(status["generation"], 0);
-        assert_eq!(status["active_workers"], 0);
+        assert!(status["active_workers"].as_array().unwrap().is_empty());
+        assert_eq!(status["is_paused"], false);
+        assert!(status["started_at"].is_null());
     }
 
     #[tokio::test]

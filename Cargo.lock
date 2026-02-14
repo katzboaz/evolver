@@ -592,6 +592,7 @@ name = "evolver-tui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "crossterm",
  "evolver-core",
  "futures",

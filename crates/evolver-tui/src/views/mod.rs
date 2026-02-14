@@ -6,3 +6,4 @@ pub mod history;
 pub mod failures;
 pub mod research;
 pub mod merge_queue;
+pub mod help;

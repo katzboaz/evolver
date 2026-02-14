@@ -30,7 +30,7 @@ impl Default for ChaosTestConfig {
     fn default() -> Self {
         Self {
             timeout_seconds: 300, // 5 minutes
-            model: "claude-sonnet-4-5-20250514".to_string(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
             max_turns: 30,
         }
     }
@@ -422,7 +422,7 @@ mod tests {
         let agent = ChaosTesterAgent::new(ChaosTestConfig {
             timeout_seconds: 1, // 1 second timeout
             max_turns: 1000,
-            model: "claude-sonnet-4-5-20250514".to_string(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
         });
 
         let result = agent

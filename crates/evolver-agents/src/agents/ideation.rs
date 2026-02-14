@@ -449,7 +449,7 @@ mod tests {
             role: AgentRole::Ideation,
             system_prompt: format!("You are {name}, focused on improvements."),
             tool_set: vec!["file_read".to_string()],
-            model: "claude-sonnet-4-5-20250514".to_string(),
+            model: "claude-sonnet-4-5-20250929".to_string(),
             temperature: 0.7,
             max_turns: 50,
             timeout_seconds: 1800,

@@ -28,7 +28,7 @@ pub fn render(f: &mut Frame, _app: &App) {
 
     // Content - informational message
     let content = Paragraph::new(
-        " No data available\n\n Merge queue is populated during execution phase.\n Ideas that pass validation are queued here for merging into the main branch."
+        " No items in merge queue \u{2014} items appear during the Execution phase"
     )
     .style(Style::default().fg(Color::DarkGray))
     .block(
@@ -78,7 +78,7 @@ mod tests {
         app.status = Some(crate::client::StatusResponse {
             phase: "merge".to_string(),
             generation: 10,
-            active_workers: 0,
+            active_workers: vec![],
             is_running: false,
             ..Default::default()
         });
