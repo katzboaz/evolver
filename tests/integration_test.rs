@@ -150,6 +150,9 @@ fn build_app_state() -> AppState {
         state,
         control_tx,
         event_tx,
+        project_name: "test-project".to_string(),
+        project_path: "/tmp/test".to_string(),
+        port: 3742,
     }
 }
 
@@ -500,6 +503,9 @@ async fn test_orchestrator_updates_shared_state_for_server() {
         state: state.clone(),
         control_tx: ctrl_tx,
         event_tx: evt_tx,
+        project_name: "test-project".to_string(),
+        project_path: "/tmp/test".to_string(),
+        port: 3742,
     };
 
     // Run one generation.

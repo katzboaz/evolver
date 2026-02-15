@@ -66,7 +66,7 @@ pub fn render(f: &mut Frame, app: &App) {
     render_activity_log(f, body_chunks[1], app);
 
     // Render footer
-    render_footer(f, main_chunks[2]);
+    render_footer(f, main_chunks[2], app);
 }
 
 /// Compute elapsed time string from an RFC 3339 `started_at` timestamp.
@@ -99,8 +99,21 @@ fn render_header(f: &mut Frame, area: Rect, phase: &str, generation: u32, is_run
     let conn_color = if app.connection_ok { Color::Green } else { Color::Red };
     let conn_text = if app.connection_ok { "connected" } else { "disconnected" };
 
+    let project_label = if app.project_name.is_empty() {
+        "evolver-rs".to_string()
+    } else {
+        app.project_name.clone()
+    };
+
+    let project_indicator = if app.project_count > 1 {
+        format!(" [{}/{}]", app.project_index, app.project_count)
+    } else {
+        String::new()
+    };
+
     let mut spans = vec![
-        Span::styled(" evolver-rs ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {} ", project_label), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(project_indicator, Style::default().fg(Color::DarkGray)),
         Span::raw("| "),
         Span::styled(format!("Gen {}", generation), Style::default().fg(Color::Yellow)),
         Span::raw(" | "),
@@ -241,14 +254,20 @@ fn render_activity_log(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Render the footer with keyboard hints
-fn render_footer(f: &mut Frame, area: Rect) {
-    let footer_text = Line::from(vec![
+fn render_footer(f: &mut Frame, area: Rect, app: &App) {
+    let mut footer_spans = vec![
         Span::styled(" 1-8", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(": views | "),
         Span::styled("jk", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::raw(": scroll | "),
-        Span::styled("Tab", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(": switch | "),
+    ];
+
+    if app.project_count > 1 {
+        footer_spans.push(Span::styled("Tab", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        footer_spans.push(Span::raw(": switch project | "));
+    }
+
+    footer_spans.extend([
         Span::styled("r", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         Span::raw(": run | "),
         Span::styled("p", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
@@ -260,6 +279,8 @@ fn render_footer(f: &mut Frame, area: Rect) {
         Span::styled("q", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(": quit "),
     ]);
+
+    let footer_text = Line::from(footer_spans);
 
     let footer = Paragraph::new(footer_text)
         .block(Block::default().borders(Borders::ALL));
