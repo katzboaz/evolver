@@ -23,10 +23,19 @@ use client::{DaemonClient, StatusResponse};
 
 /// Run the TUI application against the given daemon URL.
 ///
-/// This sets up the terminal, runs the main event loop, and restores
-/// the terminal on exit.
+/// This sets up the terminal, creates a ProjectManager for multi-project
+/// support, runs the main event loop, and restores the terminal on exit.
 pub async fn run(daemon_url: &str) -> anyhow::Result<()> {
-    let client = DaemonClient::new(daemon_url);
+    let mut manager = project_manager::ProjectManager::load();
+
+    // If a specific URL was given, try to select that port
+    if let Some(port) = daemon_url
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+    {
+        manager.select_by_port(port);
+    }
 
     // Set up the terminal.
     enable_raw_mode()?;
@@ -35,16 +44,8 @@ pub async fn run(daemon_url: &str) -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // WebSocket activity channel + connection flag
-    let (ws_tx, ws_rx) = mpsc::unbounded_channel::<ActivityEvent>();
-    let ws_connected = Arc::new(AtomicBool::new(false));
-
-    // Spawn WebSocket listener
-    spawn_ws_listener(daemon_url, ws_tx, ws_connected.clone());
-
-    // Run the main application loop.
     let mut app = App::new();
-    let result = run_loop(&mut terminal, &mut app, &client, ws_rx, ws_connected).await;
+    let result = run_multi_project_loop(&mut terminal, &mut app, &mut manager, daemon_url).await;
 
     // Restore the terminal regardless of outcome.
     disable_raw_mode()?;
@@ -56,6 +57,62 @@ pub async fn run(daemon_url: &str) -> anyhow::Result<()> {
     terminal.show_cursor()?;
 
     result
+}
+
+/// Manages the multi-project lifecycle: connecting, running the event loop,
+/// and switching projects on Tab/Shift+Tab.
+async fn run_multi_project_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    manager: &mut project_manager::ProjectManager,
+    fallback_url: &str,
+) -> anyhow::Result<()> {
+    loop {
+        // Connect to current project
+        let conn = if manager.count() > 0 {
+            manager.connect_current().await
+        } else {
+            None
+        };
+
+        let (client, project_name) = match conn {
+            Some(c) => {
+                let name = c.project_name.clone();
+                (c.client, name)
+            }
+            None => {
+                // Fall back to the URL passed via CLI
+                (DaemonClient::new(fallback_url), "disconnected".to_string())
+            }
+        };
+
+        // Update app project info
+        app.project_name = project_name;
+        app.project_count = manager.count();
+        app.project_index = manager.current_display_index();
+
+        // Set up WebSocket + polling for this project
+        let (ws_tx, ws_rx) = mpsc::unbounded_channel::<ActivityEvent>();
+        let ws_connected = Arc::new(AtomicBool::new(false));
+        spawn_ws_listener(client.base_url(), ws_tx, ws_connected.clone());
+
+        // Run event loop — returns when user quits or switches project
+        let result = run_loop(terminal, app, &client, ws_rx, ws_connected).await?;
+
+        if app.should_quit {
+            return Ok(());
+        }
+
+        // Project switch requested
+        match result {
+            Some(AppCommand::NextProject) => { manager.next(); }
+            Some(AppCommand::PrevProject) => { manager.prev(); }
+            _ => {}
+        }
+
+        app.reset_state();
+        manager.reload(); // re-read registry in case daemons started/stopped
+    }
 }
 
 /// Parse a DaemonEvent JSON string into a human-readable ActivityEvent.
@@ -266,13 +323,16 @@ fn spawn_terminal_reader(tx: mpsc::UnboundedSender<Event>) {
 }
 
 /// The main event loop: poll terminal events and daemon status on each tick.
+///
+/// Returns `Some(cmd)` if a project switch was requested, or `None` if
+/// the user quit normally.
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     client: &DaemonClient,
     mut ws_rx: mpsc::UnboundedReceiver<ActivityEvent>,
     ws_connected: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<AppCommand>> {
     // Spawn background HTTP poller
     let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<PollResult>();
     let current_view = Arc::new(std::sync::atomic::AtomicU8::new(app.current_view.as_u8()));
@@ -320,7 +380,7 @@ async fn run_loop(
                             AppCommand::Pause => { let _ = client.send_pause().await; }
                             AppCommand::Stop => { let _ = client.send_stop().await; }
                             AppCommand::NextProject | AppCommand::PrevProject => {
-                                // Handled by Task 5 when ProjectManager is wired in
+                                return Ok(Some(cmd));
                             }
                         }
                     }
@@ -390,7 +450,7 @@ async fn run_loop(
         }
 
         if app.should_quit {
-            return Ok(());
+            return Ok(None);
         }
     }
 }
