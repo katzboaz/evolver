@@ -87,6 +87,12 @@ async fn main() -> anyhow::Result<()> {
             let project_path = std::path::Path::new(&cli.project).canonicalize()
                 .unwrap_or_else(|_| std::path::PathBuf::from(&cli.project));
 
+            let project_name = project_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
             // Load config
             let config_path = evolver_core::config::EvolverConfig::project_config_path(&project_path);
             let mut config = evolver_core::config::EvolverConfig::load_or_default(&config_path);
@@ -150,6 +156,40 @@ async fn main() -> anyhow::Result<()> {
                 evt_tx.clone(),
             );
 
+            // Bind listener with auto-port fallback for default port
+            let port = cli.port;
+            let listener = match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await {
+                Ok(l) => l,
+                Err(_) if port == 3742 => {
+                    // Default port in use — find next available
+                    let next = evolver_core::daemon_registry::next_available_port(port);
+                    match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", next)).await {
+                        Ok(l) => {
+                            println!("Port {} in use. Listening on port {} (auto-assigned)", port, next);
+                            l
+                        }
+                        Err(e2) => {
+                            eprintln!("Failed to bind port {}: {}", next, e2);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Failed to bind port {}: {}", port, e);
+                    std::process::exit(1);
+                }
+            };
+            let actual_port = listener.local_addr()?.port();
+
+            // Register daemon in the global registry
+            if let Err(e) = evolver_core::daemon_registry::register_daemon(
+                &project_path.display().to_string(),
+                &project_name,
+                actual_port,
+            ) {
+                eprintln!("Warning: failed to register daemon: {}", e);
+            }
+
             // Build HTTP server state
             let app_state = evolver_daemon::server::AppState {
                 db: server_db,
@@ -158,23 +198,21 @@ async fn main() -> anyhow::Result<()> {
                 state: state.clone(),
                 control_tx: ctrl_tx,
                 event_tx: evt_tx,
+                project_name: project_name.clone(),
+                project_path: project_path.display().to_string(),
+                port: actual_port,
             };
 
             let router = evolver_daemon::server::router(app_state);
 
-            println!("Starting evolver daemon on port {}...", cli.port);
+            println!("Starting evolver daemon on port {}...", actual_port);
             println!("Project: {}", project_path.display());
             println!("Generations: {}", if config.general.max_generations == 0 {
                 "unlimited".to_string()
             } else {
                 config.general.max_generations.to_string()
             });
-
-            // Start HTTP server
-            let listener = tokio::net::TcpListener::bind(
-                format!("0.0.0.0:{}", cli.port)
-            ).await?;
-            println!("HTTP API: http://127.0.0.1:{}", cli.port);
+            println!("HTTP API: http://127.0.0.1:{}", actual_port);
 
             // Spawn orchestrator in background
             let orch_handle = tokio::spawn(async move {
@@ -192,11 +230,13 @@ async fn main() -> anyhow::Result<()> {
             });
 
             // Launch TUI — blocks until the user quits (q/Esc)
-            if let Err(e) = evolver_tui::run(&daemon_url).await {
+            let tui_url = format!("http://127.0.0.1:{}", actual_port);
+            if let Err(e) = evolver_tui::run(&tui_url).await {
                 eprintln!("TUI error: {}", e);
             }
 
-            // TUI exited — shut down server and orchestrator
+            // TUI exited — unregister and shut down
+            let _ = evolver_core::daemon_registry::unregister_daemon(actual_port);
             server_handle.abort();
             orch_handle.abort();
         }

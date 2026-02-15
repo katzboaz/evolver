@@ -37,6 +37,9 @@ pub struct AppState {
     pub state: Arc<RwLock<DaemonState>>,
     pub control_tx: watch::Sender<ControlSignal>,
     pub event_tx: broadcast::Sender<DaemonEvent>,
+    pub project_name: String,
+    pub project_path: String,
+    pub port: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -104,6 +107,8 @@ pub fn router(state: AppState) -> Router {
         .route("/stop", post(handle_stop))
         .route("/pause", post(handle_pause))
         .route("/resume", post(handle_resume))
+        // Info
+        .route("/info", get(handle_info))
         // Queries
         .route("/status", get(handle_status))
         .route("/ideas", get(handle_list_ideas).post(handle_add_idea))
@@ -131,6 +136,14 @@ pub fn router(state: AppState) -> Router {
 // ---------------------------------------------------------------------------
 // Query handlers
 // ---------------------------------------------------------------------------
+
+async fn handle_info(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "project_name": state.project_name,
+        "project_path": state.project_path,
+        "port": state.port,
+    }))
+}
 
 async fn handle_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let daemon_state = state.state.read().await;
@@ -502,7 +515,32 @@ mod tests {
             state,
             control_tx,
             event_tx,
+            project_name: "test-project".to_string(),
+            project_path: "/tmp/test".to_string(),
+            port: 3742,
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_info() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::get("/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["project_name"], "test-project");
+        assert_eq!(info["project_path"], "/tmp/test");
+        assert_eq!(info["port"], 3742);
     }
 
     #[tokio::test]
