@@ -50,12 +50,14 @@ impl View {
     }
 }
 
-/// Commands that can be dispatched to the daemon.
+/// Commands that can be dispatched to the daemon or handled by the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppCommand {
     Run,
     Pause,
     Stop,
+    NextProject,
+    PrevProject,
 }
 
 /// State for inline text input (e.g., adding an idea).
@@ -117,6 +119,12 @@ pub struct App {
     pub merge_mode: String,
     /// Pending actions to dispatch to the daemon.
     pub pending_actions: Vec<UserAction>,
+    /// Name of the currently connected project.
+    pub project_name: String,
+    /// Total number of registered projects.
+    pub project_count: usize,
+    /// Current project index (1-based for display).
+    pub project_index: usize,
 }
 
 impl App {
@@ -140,6 +148,9 @@ impl App {
             steering: Vec::new(),
             merge_mode: "Auto".to_string(),
             pending_actions: Vec::new(),
+            project_name: String::new(),
+            project_count: 0,
+            project_index: 0,
         }
     }
 
@@ -154,6 +165,25 @@ impl App {
         if self.activity_log.len() > 200 {
             self.activity_log.remove(0);
         }
+    }
+
+    /// Reset all data state (called on project switch).
+    pub fn reset_state(&mut self) {
+        self.status = None;
+        self.ideas.clear();
+        self.agents.clear();
+        self.history_text.clear();
+        self.failures.clear();
+        self.steering.clear();
+        self.merge_mode = "Auto".to_string();
+        self.scroll_offsets.clear();
+        self.input_mode = None;
+        self.pending_actions.clear();
+        self.command_mode = false;
+        self.command_input.clear();
+        self.connection_ok = false;
+        self.activity_log.clear();
+        self.current_view = View::Dashboard;
     }
 
     /// Switch to a different view (preserves per-view scroll position).
@@ -264,8 +294,8 @@ impl App {
     /// - `6`         : Failures
     /// - `7`         : Research
     /// - `8`         : MergeQueue
-    /// - `Tab`       : next view
-    /// - `Shift+Tab` : previous view
+    /// - `Tab`       : next project
+    /// - `Shift+Tab` : previous project
     /// - `j`         : scroll down
     /// - `k`         : scroll up
     /// - `g`         : jump to top
@@ -345,6 +375,20 @@ impl App {
             return None;
         }
 
+        // Tab/BackTab: project switching (before normal mode)
+        match key.code {
+            KeyCode::Tab => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    return Some(AppCommand::PrevProject);
+                }
+                return Some(AppCommand::NextProject);
+            }
+            KeyCode::BackTab => {
+                return Some(AppCommand::PrevProject);
+            }
+            _ => {}
+        }
+
         // Normal mode key handling
         match key.code {
             KeyCode::Char('q') => {
@@ -361,17 +405,6 @@ impl App {
             KeyCode::Char('6') => self.switch_view(View::Failures),
             KeyCode::Char('7') => self.switch_view(View::Research),
             KeyCode::Char('8') => self.switch_view(View::MergeQueue),
-            KeyCode::Tab => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.prev_view();
-                } else {
-                    self.next_view();
-                }
-            }
-            KeyCode::BackTab => {
-                // Alternative for Shift+Tab on some terminals
-                self.prev_view();
-            }
             KeyCode::Char('j') | KeyCode::Down => self.scroll_down(),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_up(),
             KeyCode::Left => self.prev_view(),
@@ -632,74 +665,27 @@ mod tests {
     }
 
     #[test]
-    fn test_tab_cycles_views_forward() {
+    fn test_tab_returns_next_project() {
         let mut app = App::new();
-        assert_eq!(app.current_view, View::Dashboard);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::WorkerDetail);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::Ideas);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::Registry);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::History);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::Failures);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::Research);
-
-        app.handle_key(tab_key());
-        assert_eq!(app.current_view, View::MergeQueue);
-
-        // Should wrap back to Dashboard
-        app.handle_key(tab_key());
+        let cmd = app.handle_key(tab_key());
+        assert_eq!(cmd, Some(AppCommand::NextProject));
+        // View should not change — project switching is handled externally
         assert_eq!(app.current_view, View::Dashboard);
     }
 
     #[test]
-    fn test_shift_tab_cycles_views_backward() {
+    fn test_shift_tab_returns_prev_project() {
+        // Shift+Tab on some terminals sends Tab with SHIFT modifier
         let mut app = App::new();
-        assert_eq!(app.current_view, View::Dashboard);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::MergeQueue);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::Research);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::Failures);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::History);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::Registry);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::Ideas);
-
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::WorkerDetail);
-
-        // Should wrap back to Dashboard
-        app.handle_key(shift_tab_key());
-        assert_eq!(app.current_view, View::Dashboard);
+        let cmd = app.handle_key(shift_tab_key());
+        assert_eq!(cmd, Some(AppCommand::PrevProject));
     }
 
     #[test]
-    fn test_backtab_cycles_views_backward() {
+    fn test_backtab_returns_prev_project() {
         let mut app = App::new();
-        assert_eq!(app.current_view, View::Dashboard);
-
-        app.handle_key(backtab_key());
-        assert_eq!(app.current_view, View::MergeQueue);
+        let cmd = app.handle_key(backtab_key());
+        assert_eq!(cmd, Some(AppCommand::PrevProject));
     }
 
     #[test]
@@ -955,11 +941,11 @@ mod tests {
     }
 
     #[test]
-    fn test_tab_navigation_preserves_scroll() {
+    fn test_right_arrow_navigation_preserves_scroll() {
         let mut app = App::new();
         for _ in 0..100 { app.scroll_down(); }
 
-        app.handle_key(tab_key());
+        app.handle_key(special_key(KeyCode::Right));
         // New view has its own offset (0)
         assert_eq!(app.scroll_offset(), 0);
         assert_eq!(app.current_view, View::WorkerDetail);
@@ -1006,6 +992,9 @@ mod tests {
         assert!(app.steering.is_empty());
         assert_eq!(app.merge_mode, "Auto");
         assert!(app.pending_actions.is_empty());
+        assert!(app.project_name.is_empty());
+        assert_eq!(app.project_count, 0);
+        assert_eq!(app.project_index, 0);
     }
 
     // ===========================================================================
@@ -1039,7 +1028,6 @@ mod tests {
         assert_eq!(app.handle_key(char_key('j')), None);
         assert_eq!(app.handle_key(char_key('k')), None);
         assert_eq!(app.handle_key(char_key('1')), None);
-        assert_eq!(app.handle_key(tab_key()), None);
         assert_eq!(app.handle_key(char_key('?')), None);
     }
 
@@ -1465,5 +1453,49 @@ mod tests {
             }
             _ => panic!("Expected SetPriority for second idea"),
         }
+    }
+
+    // ===========================================================================
+    // Tests for project state and reset
+    // ===========================================================================
+
+    #[test]
+    fn test_reset_state_clears_everything() {
+        let mut app = App::new();
+        app.ideas = vec![serde_json::json!({"id": "test"})];
+        app.history_text = "some history".to_string();
+        app.current_view = View::Ideas;
+        app.project_name = "old-project".to_string();
+        app.connection_ok = true;
+        app.command_mode = true;
+        app.command_input = "partial".to_string();
+        app.activity_log.push(ActivityEvent {
+            timestamp: "12:00:00".to_string(),
+            message: "test".to_string(),
+            level: EventLevel::Info,
+        });
+        app.reset_state();
+        assert!(app.ideas.is_empty());
+        assert!(app.history_text.is_empty());
+        assert_eq!(app.current_view, View::Dashboard);
+        assert!(app.agents.is_empty());
+        assert!(app.failures.is_empty());
+        assert!(app.steering.is_empty());
+        assert_eq!(app.merge_mode, "Auto");
+        assert!(app.input_mode.is_none());
+        assert!(app.pending_actions.is_empty());
+        assert!(!app.command_mode);
+        assert!(app.command_input.is_empty());
+        assert!(!app.connection_ok);
+        assert!(app.activity_log.is_empty());
+        // project_name is NOT cleared by reset_state — it's set externally
+    }
+
+    #[test]
+    fn test_reset_state_preserves_quit_flag() {
+        let mut app = App::new();
+        app.should_quit = false;
+        app.reset_state();
+        assert!(!app.should_quit);
     }
 }

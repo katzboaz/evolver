@@ -1,5 +1,6 @@
 pub mod app;
 pub mod client;
+pub mod project_manager;
 pub mod views;
 
 use std::io;
@@ -318,6 +319,9 @@ async fn run_loop(
                             AppCommand::Run => { let _ = client.send_run().await; }
                             AppCommand::Pause => { let _ = client.send_pause().await; }
                             AppCommand::Stop => { let _ = client.send_stop().await; }
+                            AppCommand::NextProject | AppCommand::PrevProject => {
+                                // Handled by Task 5 when ProjectManager is wired in
+                            }
                         }
                     }
 

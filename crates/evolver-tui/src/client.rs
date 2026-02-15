@@ -205,6 +205,13 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    /// Fetch project info from the daemon.
+    pub async fn get_info(&self) -> Result<serde_json::Value> {
+        let url = format!("{}/info", self.base_url);
+        let resp = self.client.get(&url).send().await?.json::<serde_json::Value>().await?;
+        Ok(resp)
+    }
+
     /// Set weight for a steering axis.
     pub async fn set_axis_weight(&self, axis: &str, weight: u32) -> Result<()> {
         let url = format!("{}/steering", self.base_url);
