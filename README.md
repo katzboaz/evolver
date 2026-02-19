@@ -1,5 +1,9 @@
 # evolver
 
+<p align="center">
+  <img src="docs/evolver.png" alt="evolver — autonomous project evolution" width="700" />
+</p>
+
 ### What happens when you let AI agents evolve your codebase — and then evolve themselves?
 
 evolver is an autonomous evolution engine for software projects. You point it at a git repo, walk away, and come back to find your project improved — bugs fixed, performance optimized, test coverage expanded, architecture refined. Not by a single AI pass, but through **generations** of competing AI agents that propose, implement, test, evaluate, and merge improvements in a continuous loop.
@@ -163,7 +167,7 @@ curl -X POST localhost:3742/merge-queue/<id>/approve
 
 ## The TUI
 
-Eight views, vim-style navigation (`j`/`k`/`g`/`G`), multi-project switching with `Tab`:
+Built with [FrankenTUI](https://frankentui.com/) by [@doodlestein](https://x.com/doodlestein). Eight views, vim-style navigation (`j`/`k`/`g`/`G`), multi-project switching with `Tab`:
 
 | Key | View | What You See |
 |-----|------|-------------|
