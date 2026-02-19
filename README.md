@@ -62,6 +62,66 @@ This is partially [Lamarckian](https://en.wikipedia.org/wiki/Lamarckism): acquir
 
 ---
 
+## See It In Action: Calculator App
+
+We pointed evolver at a bare-bones HTML/JS calculator and let it run. **19 autonomous cycles, 27 commits, 9 merged ideas, ~$7.70 in API costs.** Here's what happened:
+
+<table>
+<tr>
+<td align="center" width="33%">
+<img src="docs/showcase/1-basic.png" width="250" /><br/>
+<b>Gen 0 — Starting point</b><br/>
+<sub>Basic 4-function calculator. Dark theme. No history, no memory, no extras.</sub>
+</td>
+<td align="center" width="33%">
+<img src="docs/showcase/2-history.png" width="250" /><br/>
+<b>Gen 2 — History + expressions</b><br/>
+<sub>Agents added calculation history, expression display, backspace, and decimal support.</sub>
+</td>
+<td align="center" width="33%">
+<img src="docs/showcase/3-memory.png" width="250" /><br/>
+<b>Gen 4 — Memory + modes</b><br/>
+<sub>Memory functions (MC/MR/M+/M-), undo/redo, number formatting, light theme, help.</sub>
+</td>
+</tr>
+<tr>
+<td align="center" width="33%">
+<img src="docs/showcase/4-scientific.png" width="250" /><br/>
+<b>Gen 5 — Scientific mode</b><br/>
+<sub>sin/cos/tan, logarithms, factorials, powers, pi, e — full scientific calculator.</sub>
+</td>
+<td align="center" width="33%">
+<img src="docs/showcase/5-currency.png" width="250" /><br/>
+<b>Gen 7 — Currency + custom functions</b><br/>
+<sub>Live currency conversion (USD/EUR), user-defined functions f(x), equation solver.</sub>
+</td>
+<td align="center" width="33%">
+<img src="docs/showcase/6-themes.png" width="250" /><br/>
+<b>Gen 8 — Color themes</b><br/>
+<sub>The Lateral Thinker agent added a Halloween theme. Because why not.</sub>
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>Stats from the evolution run</b></summary>
+
+- **19 autonomous improvement cycles** over a single session
+- **9 ideas merged** to main, **56% merge rate**
+- **27 commits** total — ~1.4 commits per idea
+- **Feature breakdown:** 41% features, 30% refactoring, 19% testing, 11% bug fixes
+- **Total cost:** ~$7.70 in Anthropic API calls
+- Bug fixes had a **100% merge success rate**
+- The system fixed `0.1 + 0.2 = 0.3` (floating-point precision) on its own
+- It added ARIA labels and screen reader support without being asked
+- It refactored to a class-based architecture, then added Vitest unit tests for it
+
+</details>
+
+No human touched the code. The agents discovered what to improve, proposed how, implemented it in isolated worktrees, tested it, evaluated it, and merged it — generation after generation.
+
+---
+
 ## Quick Start
 
 ```bash
