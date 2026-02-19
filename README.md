@@ -1,202 +1,209 @@
 # evolver
 
-**Autonomous project evolution powered by AI agents.**
+### What happens when you let AI agents evolve your codebase — and then evolve themselves?
 
-evolver is a Rust CLI that continuously improves any software project. Point it at a git repository, and it runs an AI-driven feedback loop: analyze the codebase, generate improvement ideas, implement them in isolated git worktrees, test and evaluate the results, merge the good ones, and evolve the AI agents themselves based on what worked.
+evolver is an autonomous evolution engine for software projects. You point it at a git repo, walk away, and come back to find your project improved — bugs fixed, performance optimized, test coverage expanded, architecture refined. Not by a single AI pass, but through **generations** of competing AI agents that propose, implement, test, evaluate, and merge improvements in a continuous loop.
+
+The agents that produce good changes survive. The ones that don't are retired. The survivors mutate. Over time, the population specializes to *your* project.
+
+This is [Evolution 3.0](https://eranshir.substack.com/) — not metaphorically, but mechanically.
+
+> *"The decisive threshold isn't superintelligence — it's custody. When agents can earn, retain, and reinvest resources autonomously, evolution crosses from simulation into substrate."*
+
+---
+
+## What Actually Happens
+
+```bash
+ANTHROPIC_API_KEY=sk-... evolver run --generations 5
+```
+
+You'll see this:
+
+```
+┌─ evolver ─────────────────────── my-project ─── Gen 3/5 ──────┐
+│                                                                 │
+│  Phase: Executing        Workers: 4/4        Cost: $2.41       │
+│                                                                 │
+│  ▸ Fix N+1 query in user loader          [████████░░] Exploit  │
+│  ▸ Add connection pool retry logic       [██████░░░░] Explore  │
+│  ▸ Extract auth middleware               [████░░░░░░] Exploit  │
+│  ▸ Fuzz test payment validation          [██░░░░░░░░] Explore  │
+│                                                                 │
+│  ✓ Gen 2: 4 merged, 1 failed, $1.87                           │
+│  ✓ Gen 1: 3 merged, 2 failed, $1.54                           │
+│                                                                 │
+│  [1]Dashboard [2]Workers [3]Ideas [4]Registry ... [8]Merge     │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+Each generation runs a 10-phase pipeline:
+
+| Phase | What Happens |
+|-------|-------------|
+| **Discover** | Agents scan the codebase, identify improvement axes |
+| **Mine Failures** | Past failures become anti-patterns — the system learns from its mistakes |
+| **Research** | External knowledge gathering: best practices, patterns, known solutions |
+| **Ideate** | Multiple agents propose ideas concurrently, deduplicated by similarity |
+| **Allocate** | Ideas split into **explore** (novel, risky) and **exploit** (safe, incremental) pools |
+| **Execute** | Workers implement each idea in an isolated git worktree — main is never touched |
+| **Validate** | Integration tests + adversarial chaos testing (fuzz, boundary, concurrency) |
+| **Evaluate** | Simulated users score changes on implementation, quality, usefulness, and mission fit |
+| **Review** | Auto-merge or manual approval queue — you decide the level of control |
+| **Evolve** | Bottom 30% of agents retired. Top performers mutated and reproduced. |
+
+**The last phase is what makes this different.** The agents that proposed the best ideas — the ones that actually got merged — are the ones that reproduce. Their prompts get tweaked, their parameters adjusted, their tool configurations reshuffled. Over generations, you get a population of agents that are increasingly good at improving *your specific project*.
+
+This is partially [Lamarckian](https://en.wikipedia.org/wiki/Lamarckism): acquired improvements transmit directly to the next generation through structured knowledge, not blind mutation. One generation's hard-learned lessons become the next generation's starting conditions.
+
+---
 
 ## Quick Start
 
 ```bash
-# Build
+# Build from source
+git clone https://github.com/eranshir/evolver.git
+cd evolver
 cargo build --release
 
-# Initialize evolver in your project
+# Initialize evolver in any git project
 cd /path/to/your/project
 evolver init
 
-# Run evolution (requires Anthropic API key)
+# Let it run
 ANTHROPIC_API_KEY=sk-... evolver run --generations 5
 ```
 
-This launches the daemon, orchestrator, and an interactive TUI — all in one process.
+Three things happen simultaneously:
+1. The **orchestrator** drives the generation loop
+2. An **HTTP server** exposes a REST API + WebSocket event stream
+3. An interactive **TUI** gives you real-time visibility and control
 
-## How It Works
+### Requirements
 
-Each generation runs a 10-phase pipeline:
+- Rust toolchain (edition 2021)
+- An Anthropic API key (`ANTHROPIC_API_KEY` env var or `--api-key` flag)
+- A git repository (evolver uses worktrees for isolated execution)
+- Nothing else — SQLite is statically bundled
 
+---
+
+## The Agent Population
+
+evolver ships with two kinds of agents:
+
+### Pipeline Agents (structural, built-in)
+
+These run the evolution infrastructure — they aren't evolved themselves:
+
+| Agent | What It Does |
+|-------|-------------|
+| **Discovery** | Scans the project with file/grep/glob tools, identifies 3-7 improvement axes |
+| **Research** | Gathers external knowledge, produces briefs with sources and relevance scores |
+| **Failure Analyst** | Reads past failure records, extracts anti-patterns and dependency maps |
+| **Allocator** | Pure logic (no LLM). Scores and classifies ideas into explore/exploit pools |
+| **Integration Tester** | Runs the test suite, auto-detects test commands, compares against baseline |
+| **Chaos Tester** | Adversarial testing: fuzz, boundary, null injection, concurrency, state corruption |
+| **Simulated User** | 4-level evaluation pyramid: does it work? Is it good? Is it useful? Does it fit? |
+
+### Ideation Agents (evolved, stored in global registry)
+
+These are the ones that compete. 10 seed agents are created on `evolver init`:
+
+| Agent | Focus |
+|-------|-------|
+| Performance Optimizer | Latency, throughput, allocations, N+1 queries, parallelism |
+| Security Auditor | Injection flaws, auth gaps, crypto issues, OWASP Top 10 |
+| Code Health Maintainer | Complexity, duplication, naming, coupling, SRP violations |
+| UX Simplifier | CLI ergonomics, error messages, defaults, progress indicators |
+| Test Coverage Improver | Edge cases, error paths, boundary conditions, race conditions |
+| Documentation Enhancer | API docs, README sections, examples, ADRs |
+| Error Handling Hardener | Swallowed errors, panics, timeouts, retry logic |
+| API Ergonomics Reviewer | Naming consistency, type safety, builder patterns |
+| Dependency Modernizer | Outdated deps, CVEs, deprecated APIs, bloat reduction |
+| Lateral Thinker | Unconventional ideas, architectural shifts, cross-domain patterns |
+
+**Each generation:** agents are scored on a composite metric (quality 40%, success rate 40%, cost efficiency 20%). The bottom 30% are retired. Top performers are selected for mutation — prompt tweaks, parameter adjustments, or tool configuration changes. Over time, the population converges on what works for your project.
+
+The global registry persists across projects at `~/.evolver/registry.db` with full-text search and lineage tracking. You can trace any agent's ancestry chain back to its seed.
+
+---
+
+## Steering
+
+evolver is autonomous but not uncontrollable. You can steer it at runtime:
+
+**From the TUI:**
+- Adjust priority weights per improvement axis (0-10 scale)
+- Add your own ideas directly (`a` in Ideas view)
+- Promote or demote ideas (`+`/`-`)
+- Toggle between auto-merge and manual approval (`m` in Merge Queue)
+- Approve or reject individual merges before they reach main (`y`/`n`)
+- Pause, resume, or stop evolution at any time
+
+**From the CLI:**
+```bash
+evolver status              # what's happening right now
+evolver ideas               # list all ideas and their status
+evolver history --format md # full evolution report
+evolver registry search "performance"  # find agents by capability
+evolver registry lineage <id>          # trace an agent's ancestry
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        GENERATION LOOP                          │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  1. Discovery ──────┐                                           │
-│                     ├── Concurrent analysis                     │
-│  2. Failure Mining ─┘                                           │
-│                                                                 │
-│  3. Research ─────────── External knowledge gathering            │
-│                                                                 │
-│  4. Ideation ─────────── N agents propose ideas concurrently    │
-│                                                                 │
-│  5. Allocation ───────── Explore/exploit split (adaptive)       │
-│                                                                 │
-│  6. Execution ────────── Workers implement in git worktrees     │
-│                                                                 │
-│  7. Validation ───────── Integration tests + chaos testing      │
-│                                                                 │
-│  8. Evaluation ───────── Simulated user scoring pyramid          │
-│                                                                 │
-│  9. Review ───────────── Auto-merge or manual approval queue    │
-│                                                                 │
-│ 10. Agent Evolution ──── Score, retire bottom 30%, mutate top   │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+
+**From the HTTP API** (default port 3742):
+```bash
+curl localhost:3742/status
+curl -X POST localhost:3742/ideas -d '{"title":"Add rate limiting","description":"..."}'
+curl -X PUT localhost:3742/steering -d '{"performance":8,"security":3}'
+curl -X PUT localhost:3742/merge-mode -d '{"mode":"manual"}'
+curl -X POST localhost:3742/merge-queue/<id>/approve
 ```
 
-**Key principles:**
-- Every implementation happens in an isolated git worktree — the main branch is never touched until review passes
-- Ideas are split into **explore** (novel, risky) and **exploit** (safe, incremental) pools with an adaptive ratio
-- Agents evolve: bottom performers are retired, top performers are mutated and reproduced
-- Configurable budget caps prevent runaway API costs
+---
+
+## The TUI
+
+Eight views, vim-style navigation (`j`/`k`/`g`/`G`), multi-project switching with `Tab`:
+
+| Key | View | What You See |
+|-----|------|-------------|
+| `1` | **Dashboard** | Phase, active workers, cost tracking, color-coded activity log |
+| `2` | **Workers** | Progress bars per worker, idea titles, explore/exploit pool, elapsed time |
+| `3` | **Ideas** | Full idea list — add, prioritize, delete, retry failed ideas |
+| `4` | **Registry** | Agent browser — role, generation, success rate, cost per agent |
+| `5` | **History** | Markdown evolution report generated from the database |
+| `6` | **Failures** | Past failures with error details — the system's memory |
+| `7` | **Research** | Knowledge briefs from external research phases |
+| `8` | **Merge Queue** | Manual merge approval — the human checkpoint |
+
+The TUI auto-discovers all running evolver daemons via `~/.evolver/daemons.json` and lets you switch between projects.
+
+---
 
 ## Architecture
 
 ```
 evolver-rs/
 ├── crates/
-│   ├── evolver-core       # Shared types, database, config, state
-│   ├── evolver-agents     # Claude API client, agent loop engine, all agent implementations
-│   ├── evolver-registry   # Global agent registry (SQLite + FTS5), evolution algorithm
-│   ├── evolver-daemon     # CLI binary, HTTP/WS server, orchestrator, git worktree management
-│   ├── evolver-tui        # Interactive terminal UI (ratatui)
-│   └── evolver-web        # WASM browser component (thin API client)
+│   ├── evolver-core       # Types, database (SQLite/WAL), config, state, daemon discovery
+│   ├── evolver-agents     # Claude API client, agent loop engine, tools, all agent impls
+│   ├── evolver-registry   # Global agent registry, FTS5 search, evolution algorithm
+│   ├── evolver-daemon     # CLI binary, HTTP/WS server (axum), orchestrator, git worktrees
+│   ├── evolver-tui        # Terminal UI (ratatui), 8 views, real-time WebSocket events
+│   └── evolver-web        # WASM browser component (thin fetch-based API client)
 ```
 
-The daemon is the single binary. When you run `evolver run`, it spawns:
-1. **Orchestrator** — drives the generation loop
-2. **HTTP/WS Server** — REST API + WebSocket event stream (axum)
-3. **TUI** — full-screen terminal interface (ratatui)
+**Key design decisions:**
+- **Isolated execution**: Every idea is implemented in its own git worktree. Workers never touch the main branch. Failed ideas are discarded with zero risk.
+- **Budget-aware**: Configurable per-generation cost caps ($5 default). The system tracks token usage and cost per agent, per idea, per generation.
+- **Adaptive explore/exploit**: The ratio (default 70/30) self-adjusts based on prior generation performance. If exploration is yielding results, it gets more budget. If not, exploitation takes over.
+- **No runtime dependencies**: Single binary. SQLite bundled statically. Just Rust, an API key, and a git repo.
 
-## CLI Usage
-
-```
-evolver <COMMAND>
-
-Commands:
-  init                Initialize evolver for a project
-  run                 Start the daemon and run evolution
-  stop                Stop a running evolution
-  pause               Pause evolution
-  resume              Resume evolution
-  status              Show current status
-  ideas               List ideas from the current/last run
-  tui                 Start the TUI (connect to running daemon)
-  registry list       List all agents in the registry
-  registry search     Search agents by keyword
-  registry lineage    Show agent ancestry chain
-  history             Generate history report (--format md|html)
-
-Options:
-  --port <PORT>       Daemon port [default: 3742]
-  --project <PATH>    Project directory [default: .]
-```
-
-### Examples
-
-```bash
-# Run unlimited generations
-evolver run --generations 0
-
-# Run with a custom port
-evolver --port 4000 run --generations 10
-
-# Connect TUI to a running daemon
-evolver --port 4000 tui
-
-# Check status from CLI
-evolver status
-
-# Search the agent registry
-evolver registry search "performance"
-
-# Generate an HTML history report
-evolver history --format html
-```
-
-## TUI
-
-The interactive terminal UI provides 8 views for monitoring and steering evolution:
-
-| Key | View | Description |
-|-----|------|-------------|
-| `1` | Dashboard | Phase display, active workers, cost tracking, activity log |
-| `2` | Workers | Active workers with progress bars, idea titles, elapsed time |
-| `3` | Ideas | Full idea list — adjust priority, delete, add new ideas, retry failed |
-| `4` | Registry | Agent browser — role, generation, success rate, cost |
-| `5` | History | Markdown history report from the project database |
-| `6` | Failures | Past worker failures with error details |
-| `7` | Research | Knowledge briefs from the research phase |
-| `8` | Merge Queue | Manual merge approval — approve/reject ideas before they reach main |
-
-**Navigation:** `j`/`k` scroll, `g`/`G` jump to top/bottom, `Tab`/`Shift+Tab` switch projects, `r`/`p`/`s` run/pause/stop, `?` help, `:` command mode.
-
-**Multi-project:** The TUI discovers all running evolver daemons and lets you switch between them with Tab.
-
-## Agents
-
-### Structural Agents (built-in)
-
-| Agent | Role |
-|-------|------|
-| **Discovery** | Scans the project to identify improvement axes |
-| **Research** | Gathers external best practices and patterns |
-| **Failure Analyst** | Extracts anti-patterns from past failures |
-| **Allocation Controller** | Classifies ideas into explore/exploit pools (no LLM) |
-| **Integration Tester** | Runs the test suite, detects regressions |
-| **Chaos Tester** | Adversarial testing: fuzz, boundary, null, concurrency, state corruption |
-| **Simulated User** | Evaluates changes on a 4-level pyramid: implementation, quality, usefulness, mission |
-
-### Registry Agents (evolved)
-
-10 seed agents are created on `evolver init`, then evolved each generation:
-
-- Performance Optimizer
-- Security Auditor
-- Code Health Maintainer
-- UX Simplifier
-- Test Coverage Improver
-- Documentation Enhancer
-- Error Handling Hardener
-- API Ergonomics Reviewer
-- Dependency Modernizer
-- Lateral Thinker
-
-Each generation, agents are scored (quality 40%, success rate 40%, cost efficiency 20%). The bottom 30% are retired and top performers are mutated (prompt tweaks, parameter adjustments, or tool changes).
-
-## HTTP API
-
-The daemon exposes a REST API on port 3742 (auto-fallback if in use):
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/run`, `/stop`, `/pause`, `/resume` | Control signals |
-| `GET` | `/status`, `/info` | Daemon status and project info |
-| `GET/POST` | `/ideas` | List or add ideas |
-| `POST` | `/ideas/{id}/priority` | Set idea priority |
-| `POST` | `/ideas/{id}/retry` | Retry a failed idea |
-| `GET/PUT` | `/steering` | Read/write axis priority weights |
-| `GET/PUT` | `/merge-mode` | Toggle auto/manual merge |
-| `POST` | `/merge-queue/{id}/approve` | Approve a pending merge |
-| `POST` | `/merge-queue/{id}/reject` | Reject a pending merge |
-| `GET` | `/registry/agents` | List agents |
-| `GET` | `/registry/search?q=...` | Full-text search agents |
-| `GET` | `/registry/lineage/{id}` | Agent ancestry chain |
-| `GET` | `/history?format=md\|html` | History report |
-| `GET` | `/failures` | Failure records |
-| `GET` | `/ws` | WebSocket event stream |
+---
 
 ## Configuration
 
-After `evolver init`, edit `.evolver/config.toml`:
+After `evolver init`, tune `.evolver/config.toml`:
 
 ```toml
 [general]
@@ -208,7 +215,7 @@ worker_timeout_minutes = 30
 [budget]
 max_cost_per_generation = 5.0      # USD cap per generation
 explore_exploit_ratio = [70, 30]   # % explore vs exploit
-adaptive_ratio = true              # auto-adjust based on results
+adaptive_ratio = true              # auto-adjust ratio based on results
 
 [phases]
 discovery_frequency = 3            # run discovery every N generations
@@ -222,21 +229,37 @@ require_simulated_users = true
 chaos_test_timeout = 300           # seconds
 ```
 
-## Storage
+---
 
-| Path | Contents |
-|------|----------|
-| `.evolver/config.toml` | Per-project configuration |
-| `.evolver/evolver.db` | Per-project SQLite database (ideas, generations, worker runs, scores) |
-| `~/.evolver/registry.db` | Global agent registry shared across projects |
-| `~/.evolver/daemons.json` | Active daemon discovery (supports up to 58 concurrent daemons) |
+## HTTP API Reference
 
-## Requirements
+Full REST API on port 3742 (auto-fallback if in use):
 
-- **Rust** toolchain (edition 2021)
-- **Anthropic API key** — set `ANTHROPIC_API_KEY` env var or pass `--api-key`
-- **Git repository** — evolver uses git worktrees for isolated execution
-- No other runtime dependencies (SQLite is statically bundled)
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/run` `/stop` `/pause` `/resume` | Control signals |
+| `GET` | `/status` `/info` | Daemon status, project info |
+| `GET/POST` | `/ideas` | List or submit ideas |
+| `POST` | `/ideas/{id}/priority` | Adjust idea priority |
+| `POST` | `/ideas/{id}/retry` | Retry a failed idea |
+| `GET/PUT` | `/steering` | Read/write axis priority weights |
+| `GET/PUT` | `/merge-mode` | Toggle auto/manual merge mode |
+| `POST` | `/merge-queue/{id}/approve` | Approve a pending merge |
+| `POST` | `/merge-queue/{id}/reject` | Reject a pending merge |
+| `GET` | `/registry/agents` | List all agents |
+| `GET` | `/registry/search?q=...` | Full-text search agents |
+| `GET` | `/registry/lineage/{id}` | Agent ancestry chain |
+| `GET` | `/history?format=md\|html` | Evolution history report |
+| `GET` | `/failures` | Failure records |
+| `GET` | `/ws` | WebSocket real-time event stream |
+
+---
+
+## Background
+
+evolver was built as a concrete exploration of what happens when you give software agents the machinery of evolution: variation, selection, inheritance, and — crucially — the ability to modify their own selection landscape.
+
+The ideas behind it are described in depth in [Custody: When Evolution Learned to Pay Its Own Bills](https://eranshir.substack.com/).
 
 ## License
 
