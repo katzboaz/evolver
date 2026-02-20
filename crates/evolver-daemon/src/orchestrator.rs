@@ -686,6 +686,10 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
 
             let mut handles = Vec::new();
 
+            let worker_timeout = std::time::Duration::from_secs(
+                self.config.general.worker_timeout_minutes as u64 * 60
+            );
+
             for idea in chunk {
                 let idea = idea.clone();
                 let idea_id = idea.id.clone();
@@ -696,7 +700,26 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
                 let state = self.state.clone();
 
                 let handle = tokio::spawn(async move {
-                    execute_single_idea(client, git, &idea, &model, event_tx, state).await
+                    let result = match tokio::time::timeout(
+                        worker_timeout,
+                        execute_single_idea(client, git.clone(), &idea, &model, event_tx, state.clone()),
+                    ).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // Timeout: execute_single_idea was cancelled, so its cleanup
+                            // code never ran. Clean up worktree and worker state here.
+                            let id_str = idea.id.to_string();
+                            let short_id = &id_str[..8.min(id_str.len())];
+                            let branch_name = format!("evolver/idea-{short_id}");
+                            let _ = git.remove_worktree_keep_branch(&branch_name).await;
+                            {
+                                let mut st = state.write().await;
+                                st.active_workers.retain(|w| w.idea_id != idea.id.to_string());
+                            }
+                            Err(anyhow::anyhow!("Worker timed out after {} minutes", worker_timeout.as_secs() / 60))
+                        }
+                    };
+                    result
                 });
                 handles.push((idea_id, handle));
             }
@@ -758,7 +781,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             }
 
             // Check out the worker's existing branch into a worktree for testing
-            let worktree_path = match self.git.checkout_worktree_branch(&result.branch_name) {
+            let worktree_path = match self.git.checkout_worktree_branch(&result.branch_name).await {
                 Ok(p) => p,
                 Err(e) => {
                     validations.push(ValidationResult {
@@ -821,7 +844,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             };
 
             // Remove worktree but keep branch for merge phase
-            let _ = self.git.remove_worktree_keep_branch(&result.branch_name);
+            let _ = self.git.remove_worktree_keep_branch(&result.branch_name).await;
             validations.push(validation);
         }
 
@@ -965,7 +988,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             if result.passed && !result.branch_name.is_empty() {
                 match merge_mode {
                     MergeMode::Auto => {
-                        match self.git.merge_branch(&result.branch_name) {
+                        match self.git.merge_branch(&result.branch_name).await {
                             Ok(()) => {
                                 outcomes.push(ReviewOutcome {
                                     idea_id: result.idea_id.clone(),
@@ -1018,7 +1041,7 @@ impl<C: ApiClient + Clone + 'static> Orchestrator<C> {
             // Only delete branch if not merge-pending
             let is_pending = outcomes.last().map_or(false, |o| o.merge_pending);
             if !result.branch_name.is_empty() && !is_pending {
-                let _ = self.git.delete_branch(&result.branch_name);
+                let _ = self.git.delete_branch(&result.branch_name).await;
             }
         }
 
@@ -1166,7 +1189,7 @@ async fn execute_single_idea<C: ApiClient + Clone>(
 
     tracing::info!(idea_title = %idea.title, branch = %branch_name, "Creating worktree for idea");
     // Create worktree on a new branch
-    let worktree_path = git.create_worktree_branch(&branch_name)?;
+    let worktree_path = git.create_worktree_branch(&branch_name).await?;
     tracing::info!(worktree = %worktree_path.display(), "Worktree created");
 
     // Emit worker started
@@ -1225,53 +1248,60 @@ async fn execute_single_idea<C: ApiClient + Clone>(
         .with_model(model);
     let user_msg = format!("Implement this improvement: {}", idea.title);
 
-    let loop_result = engine.run(&user_msg, Some(&system_prompt)).await?;
+    let loop_result = engine.run(&user_msg, Some(&system_prompt)).await;
 
-    // Commit all changes in the worktree to the branch
-    let _ = git.commit_worktree(
-        &branch_name,
-        &format!("evolver: implement {}", idea.title),
-    );
+    // On success: commit and diff while worktree still has changes
+    let worker_result = match loop_result {
+        Ok(loop_result) => {
+            // Commit all changes in the worktree to the branch
+            let _ = git.commit_worktree(
+                &branch_name,
+                &format!("evolver: implement {}", idea.title),
+            ).await;
 
-    // Get diff of the branch against main
-    let diff = git.diff_worktree(&format!("idea-{short_id}")).unwrap_or_default();
+            // Get diff of the branch against main
+            let diff = git.diff_worktree(&format!("idea-{short_id}")).await.unwrap_or_default();
 
-    // Remove worktree but keep the branch for validation/merge
-    let _ = git.remove_worktree_keep_branch(&branch_name);
+            let success = !diff.is_empty();
+            let cost = loop_result.token_usage.cost_usd;
+            tracing::info!(
+                idea_title = %idea.title,
+                diff_empty = diff.is_empty(),
+                terminated_early = loop_result.terminated_early,
+                termination_reason = ?loop_result.termination_reason,
+                turns = loop_result.turns,
+                cost_usd = cost,
+                success = success,
+                "Worker execution result"
+            );
 
-    // A worker is successful if it produced a diff — even if it hit budget limits.
-    // The validation phase will determine if the changes are actually good.
-    let success = !diff.is_empty();
-    let cost = loop_result.token_usage.cost_usd;
-    tracing::info!(
-        idea_title = %idea.title,
-        diff_empty = diff.is_empty(),
-        terminated_early = loop_result.terminated_early,
-        termination_reason = ?loop_result.termination_reason,
-        turns = loop_result.turns,
-        cost_usd = cost,
-        success = success,
-        "Worker execution result"
-    );
+            Ok(WorkerResult {
+                idea_id: idea.id.clone(),
+                success,
+                diff,
+                branch_name: branch_name.clone(),
+                cost,
+            })
+        }
+        Err(e) => Err(e),
+    };
 
-    // Remove worker from active workers in daemon state
+    // Always clean up worktree and worker state — runs regardless of success or failure
+    let _ = git.remove_worktree_keep_branch(&branch_name).await;
     {
         let mut st = state.write().await;
         st.active_workers.retain(|w| w.idea_id != idea.id.to_string());
     }
 
-    let _ = event_tx.send(DaemonEvent::WorkerCompleted {
-        idea_id: idea.id.clone(),
-        success,
-    });
+    // Emit completion event if we have a result
+    if let Ok(ref result) = worker_result {
+        let _ = event_tx.send(DaemonEvent::WorkerCompleted {
+            idea_id: idea.id.clone(),
+            success: result.success,
+        });
+    }
 
-    Ok(WorkerResult {
-        idea_id: idea.id.clone(),
-        success,
-        diff,
-        branch_name,
-        cost,
-    })
+    Ok(worker_result?)
 }
 
 // ===========================================================================

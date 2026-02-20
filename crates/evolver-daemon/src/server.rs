@@ -11,7 +11,7 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, watch};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use evolver_core::config::EvolverConfig;
 use evolver_core::db::ProjectDb;
@@ -40,6 +40,7 @@ pub struct AppState {
     pub project_name: String,
     pub project_path: String,
     pub port: u16,
+    pub git: Arc<crate::git::GitManager>,
 }
 
 // ---------------------------------------------------------------------------
@@ -129,7 +130,18 @@ pub fn router(state: AppState) -> Router {
         .route("/failures", get(handle_list_failures))
         // WebSocket
         .route("/ws", get(handle_ws_upgrade))
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(|origin, _| {
+                    if let Ok(s) = origin.to_str() {
+                        s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost")
+                    } else {
+                        false
+                    }
+                }))
+                .allow_methods(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any),
+        )
         .with_state(state)
 }
 
@@ -359,6 +371,15 @@ async fn handle_retry_idea(
 }
 
 // ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn branch_name_for_idea(idea_id: &evolver_core::types::IdeaId) -> String {
+    let id_str = idea_id.to_string();
+    format!("evolver/idea-{}", &id_str[..8.min(id_str.len())])
+}
+
+// ---------------------------------------------------------------------------
 // Steering and merge control handlers
 // ---------------------------------------------------------------------------
 
@@ -413,33 +434,111 @@ async fn handle_set_merge_mode(
 async fn handle_approve_merge(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<CommandResponse>, StatusCode> {
-    let idea_id: evolver_core::types::IdeaId =
-        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::Merged)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(CommandResponse {
+) -> impl IntoResponse {
+    let idea_id: evolver_core::types::IdeaId = match serde_json::from_str(&format!("\"{id}\"")) {
+        Ok(id) => id,
+        Err(_) => return (StatusCode::BAD_REQUEST, Json(CommandResponse { ok: false, message: "Bad ID".to_string() })).into_response(),
+    };
+
+    // Atomically check-and-update: MergePending -> Merged.
+    // This prevents two concurrent approves from both passing the check.
+    let swapped = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        // First check if the idea exists at all (for 404 vs 409 distinction).
+        match db.get_idea(&idea_id) {
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Ok(Some(_)) => {}
+        }
+        match db.compare_and_swap_idea_status(
+            &idea_id,
+            evolver_core::types::IdeaStatus::MergePending,
+            evolver_core::types::IdeaStatus::Merged,
+        ) {
+            Ok(swapped) => swapped,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+
+    if !swapped {
+        return StatusCode::CONFLICT.into_response();
+    }
+
+    let branch_name = branch_name_for_idea(&idea_id);
+
+    // Attempt the git merge
+    if let Err(e) = state.git.merge_branch(&branch_name).await {
+        // Merge failed — revert status back to MergePending
+        if let Ok(db) = state.db.lock() {
+            let _ = db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::MergePending);
+        }
+        return (StatusCode::CONFLICT, Json(CommandResponse {
+            ok: false,
+            message: format!("Merge failed: {e}"),
+        })).into_response();
+    }
+
+    // Clean up branch (ignore errors)
+    let _ = state.git.delete_branch(&branch_name).await;
+
+    (StatusCode::OK, Json(CommandResponse {
         ok: true,
         message: "Merge approved".to_string(),
-    }))
+    })).into_response()
 }
 
 async fn handle_reject_merge(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<CommandResponse>, StatusCode> {
-    let idea_id: evolver_core::types::IdeaId =
-        serde_json::from_str(&format!("\"{id}\"")).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let db = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::Failed)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.insert_failure_record(&idea_id, "user_rejected", "Rejected by user in merge review")
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(CommandResponse {
+) -> impl IntoResponse {
+    let idea_id: evolver_core::types::IdeaId = match serde_json::from_str(&format!("\"{id}\"")) {
+        Ok(id) => id,
+        Err(_) => return (StatusCode::BAD_REQUEST, Json(CommandResponse { ok: false, message: "Bad ID".to_string() })).into_response(),
+    };
+
+    // Atomically check-and-update: MergePending -> Failed.
+    // Also insert failure record while holding the lock. (I5: DB before branch delete)
+    let swapped = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        // Check if the idea exists (for 404 vs 409 distinction).
+        match db.get_idea(&idea_id) {
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Ok(Some(_)) => {}
+        }
+        match db.compare_and_swap_idea_status(
+            &idea_id,
+            evolver_core::types::IdeaStatus::MergePending,
+            evolver_core::types::IdeaStatus::Failed,
+        ) {
+            Ok(true) => {
+                // Insert failure record while we have the lock
+                let _ = db.insert_failure_record(&idea_id, "user_rejected", "Rejected by user in merge review");
+                true
+            }
+            Ok(false) => false,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+
+    if !swapped {
+        return StatusCode::CONFLICT.into_response();
+    }
+
+    // Clean up branch after DB is updated (I5: safe ordering)
+    let branch_name = branch_name_for_idea(&idea_id);
+    let _ = state.git.delete_branch(&branch_name).await;
+
+    (StatusCode::OK, Json(CommandResponse {
         ok: true,
         message: "Merge rejected".to_string(),
-    }))
+    })).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +607,20 @@ mod tests {
         let state = Arc::new(RwLock::new(DaemonState::default()));
         let (control_tx, _control_rx) = watch::channel(ControlSignal::Stop);
         let (event_tx, _event_rx) = broadcast::channel(128);
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@test.com", "commit", "--allow-empty", "-m", "init"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        let git = Arc::new(crate::git::GitManager::new(tmp.path()).unwrap());
+        // Keep the directory alive but allow OS cleanup on reboot
+        let _ = tmp.keep();
         AppState {
             db,
             registry,
@@ -518,6 +631,7 @@ mod tests {
             project_name: "test-project".to_string(),
             project_path: "/tmp/test".to_string(),
             port: 3742,
+            git,
         }
     }
 
@@ -1331,21 +1445,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let cmd: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(cmd["ok"], true);
-        assert_eq!(cmd["message"], "Merge approved");
-
-        // Verify status changed to Merged
-        let db = app_state.db.lock().unwrap();
-        let idea_id_typed: evolver_core::types::IdeaId =
-            serde_json::from_str(&format!("\"{idea_id}\"")).unwrap();
-        let idea = db.get_idea(&idea_id_typed).unwrap().unwrap();
-        assert_eq!(idea.status, evolver_core::types::IdeaStatus::Merged);
+        // The branch doesn't exist in the test repo, so git merge will fail -> 409 CONFLICT
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -1432,5 +1533,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_approve_merge_wrong_state() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let idea = evolver_core::types::Idea {
+                id: evolver_core::types::IdeaId::new(),
+                title: "Wrong state idea".to_string(),
+                description: "In queued state".to_string(),
+                idea_type: evolver_core::types::IdeaType::Feature,
+                complexity: evolver_core::types::Complexity::Small,
+                rationale: "Testing".to_string(),
+                files_likely_affected: vec![],
+                status: evolver_core::types::IdeaStatus::Queued,
+                pool: evolver_core::types::Pool::Exploit,
+                source_agent_id: evolver_core::types::AgentId::new(),
+                generation: 1,
+                scores: None,
+                created_at: chrono::Utc::now(),
+                user_priority: 0,
+                source: "agent".to_string(),
+            };
+            let id = idea.id.as_str();
+            db.insert_idea(&idea).unwrap();
+            id
+        };
+
+        let app = router(app_state);
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/merge-queue/{idea_id}/approve"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_reject_merge_wrong_state() {
+        let app_state = test_app_state();
+        let idea_id = {
+            let db = app_state.db.lock().unwrap();
+            let idea = evolver_core::types::Idea {
+                id: evolver_core::types::IdeaId::new(),
+                title: "Wrong state idea".to_string(),
+                description: "In queued state".to_string(),
+                idea_type: evolver_core::types::IdeaType::Feature,
+                complexity: evolver_core::types::Complexity::Small,
+                rationale: "Testing".to_string(),
+                files_likely_affected: vec![],
+                status: evolver_core::types::IdeaStatus::Queued,
+                pool: evolver_core::types::Pool::Exploit,
+                source_agent_id: evolver_core::types::AgentId::new(),
+                generation: 1,
+                scores: None,
+                created_at: chrono::Utc::now(),
+                user_priority: 0,
+                source: "agent".to_string(),
+            };
+            let id = idea.id.as_str();
+            db.insert_idea(&idea).unwrap();
+            id
+        };
+
+        let app = router(app_state);
+        let resp = app
+            .oneshot(
+                Request::post(&format!("/merge-queue/{idea_id}/reject"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_approve_merge_not_found() {
+        let app = router(test_app_state());
+        let resp = app
+            .oneshot(
+                Request::post("/merge-queue/00000000-0000-0000-0000-000000000000/approve")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

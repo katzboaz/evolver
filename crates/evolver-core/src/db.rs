@@ -134,7 +134,7 @@ pub struct ProjectDb {
 impl ProjectDb {
     pub fn open(path: &std::path::Path) -> DbResult<Self> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         let mut db = Self { conn };
         migrations().to_latest(&mut db.conn)?;
         Ok(db)
@@ -142,6 +142,7 @@ impl ProjectDb {
 
     pub fn open_in_memory() -> DbResult<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         let mut db = Self { conn };
         migrations().to_latest(&mut db.conn)?;
         Ok(db)
@@ -196,6 +197,26 @@ impl ProjectDb {
             params![serde_json::to_string(&status)?, id.as_str()],
         )?;
         Ok(())
+    }
+
+    /// Atomically update idea status only if the current status matches `expected`.
+    /// Returns `Ok(true)` if the row was updated, `Ok(false)` if the status didn't match
+    /// (or the idea doesn't exist).
+    pub fn compare_and_swap_idea_status(
+        &self,
+        id: &IdeaId,
+        expected: IdeaStatus,
+        new_status: IdeaStatus,
+    ) -> DbResult<bool> {
+        let rows = self.conn.execute(
+            "UPDATE ideas SET status = ?1 WHERE id = ?2 AND status = ?3",
+            params![
+                serde_json::to_string(&new_status)?,
+                id.as_str(),
+                serde_json::to_string(&expected)?,
+            ],
+        )?;
+        Ok(rows > 0)
     }
 
     pub fn list_all_ideas(&self) -> DbResult<Vec<Idea>> {
@@ -505,6 +526,17 @@ mod tests {
         let fetched = db.get_steering_axes().unwrap();
         let security = fetched.iter().find(|a| a.axis == "security").unwrap();
         assert_eq!(security.weight, 8); // unchanged by re-seed
+    }
+
+    #[test]
+    fn test_busy_timeout_is_set() {
+        let db = test_db();
+        let timeout: i64 = db.conn.query_row(
+            "PRAGMA busy_timeout",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(timeout, 5000);
     }
 
     #[test]

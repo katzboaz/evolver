@@ -143,6 +143,14 @@ fn build_app_state() -> AppState {
     let (control_tx, _) = watch::channel(ControlSignal::Stop);
     let (event_tx, _) = broadcast::channel(128);
 
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::process::Command::new("git").args(["init"]).current_dir(tmp.path()).output().unwrap();
+    std::process::Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@test.com", "commit", "--allow-empty", "-m", "init"])
+        .current_dir(tmp.path()).output().unwrap();
+    let git = Arc::new(evolver_daemon::git::GitManager::new(tmp.path()).unwrap());
+    let _ = tmp.keep();
+
     AppState {
         db,
         registry,
@@ -153,6 +161,7 @@ fn build_app_state() -> AppState {
         project_name: "test-project".to_string(),
         project_path: "/tmp/test".to_string(),
         port: 3742,
+        git,
     }
 }
 
@@ -489,7 +498,7 @@ async fn test_orchestrator_updates_shared_state_for_server() {
         MockApiClient,
         db.clone(),
         registry.clone(),
-        git,
+        git.clone(),
         state.clone(),
         ctrl_rx,
         evt_tx.clone(),
@@ -506,6 +515,7 @@ async fn test_orchestrator_updates_shared_state_for_server() {
         project_name: "test-project".to_string(),
         project_path: "/tmp/test".to_string(),
         port: 3742,
+        git,
     };
 
     // Run one generation.

@@ -142,7 +142,13 @@ async fn main() -> anyhow::Result<()> {
             let (evt_tx, _evt_rx) = tokio::sync::broadcast::channel(256);
 
             // API client
-            let client = evolver_agents::api::AnthropicClient::new(api_key);
+            let client = match evolver_agents::api::AnthropicClient::new(api_key) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Invalid API key: {}", e);
+                    std::process::exit(1);
+                }
+            };
 
             // Build orchestrator
             let mut orchestrator = evolver_daemon::orchestrator::Orchestrator::new(
@@ -150,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
                 client,
                 orch_db,
                 orch_registry,
-                git,
+                git.clone(),
                 state.clone(),
                 ctrl_rx,
                 evt_tx.clone(),
@@ -158,12 +164,12 @@ async fn main() -> anyhow::Result<()> {
 
             // Bind listener with auto-port fallback for default port
             let port = cli.port;
-            let listener = match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await {
+            let listener = match tokio::net::TcpListener::bind(format!("127.0.0.1:{}", port)).await {
                 Ok(l) => l,
                 Err(_) if port == 3742 => {
                     // Default port in use — find next available
                     let next = evolver_core::daemon_registry::next_available_port(port);
-                    match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", next)).await {
+                    match tokio::net::TcpListener::bind(format!("127.0.0.1:{}", next)).await {
                         Ok(l) => {
                             println!("Port {} in use. Listening on port {} (auto-assigned)", port, next);
                             l
@@ -201,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
                 project_name: project_name.clone(),
                 project_path: project_path.display().to_string(),
                 port: actual_port,
+                git: git.clone(),
             };
 
             let router = evolver_daemon::server::router(app_state);

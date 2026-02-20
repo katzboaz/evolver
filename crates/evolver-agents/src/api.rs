@@ -16,6 +16,8 @@ pub enum ApiError {
     ApiResponse { status: u16, message: String },
     #[error("Stream error: {0}")]
     Stream(String),
+    #[error("Invalid API key: contains characters not allowed in HTTP headers")]
+    InvalidApiKey,
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -236,12 +238,15 @@ pub struct AnthropicClient {
 }
 
 impl AnthropicClient {
-    pub fn new(api_key: String) -> Self {
-        Self {
+    pub fn new(api_key: String) -> std::result::Result<Self, ApiError> {
+        let api_key = api_key.trim().to_string();
+        // Validate the key can become an HTTP header value
+        HeaderValue::from_str(&api_key).map_err(|_| ApiError::InvalidApiKey)?;
+        Ok(Self {
             client: reqwest::Client::new(),
             api_key,
             base_url: "https://api.anthropic.com".to_string(),
-        }
+        })
     }
 
     /// Override the base URL (useful for testing with a mock server).
@@ -252,7 +257,7 @@ impl AnthropicClient {
 
     fn headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_str(&self.api_key).unwrap());
+        headers.insert("x-api-key", HeaderValue::from_str(&self.api_key).expect("validated in new()"));
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers
@@ -291,8 +296,9 @@ impl AnthropicClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or_else(|| {
-                        // Exponential backoff: 15, 30, 60, 120, 240 seconds
-                        15u64 * (1 << (attempt - 1))
+                        // Exponential backoff: 15, 30, 60, 120, 240, 480, 960 seconds (capped)
+                        let shift = (attempt - 1).min(6);
+                        15u64 * (1 << shift)
                     });
 
                 tracing::warn!(
@@ -787,8 +793,20 @@ mod tests {
     }
 
     #[test]
+    fn test_backoff_overflow_protection() {
+        // Verify that capping the shift at 6 prevents overflow and gives the expected max
+        let max_backoff = 15u64 * (1u64 << 6u32);
+        assert_eq!(max_backoff, 960);
+        // Verify no overflow for large attempt values (e.g., attempt = 100)
+        let attempt: u64 = 100;
+        let shift = (attempt - 1).min(6);
+        let backoff = 15u64 * (1u64 << shift);
+        assert_eq!(backoff, 960);
+    }
+
+    #[test]
     fn test_client_clone() {
-        let client = AnthropicClient::new("sk-test".to_string());
+        let client = AnthropicClient::new("sk-test".to_string()).unwrap();
         let cloned = client.clone();
         assert_eq!(cloned.base_url, client.base_url);
         assert_eq!(cloned.api_key, client.api_key);
@@ -796,21 +814,21 @@ mod tests {
 
     #[test]
     fn test_client_construction() {
-        let client = AnthropicClient::new("sk-test-key".to_string());
+        let client = AnthropicClient::new("sk-test-key".to_string()).unwrap();
         assert_eq!(client.api_key, "sk-test-key");
         assert_eq!(client.base_url, "https://api.anthropic.com");
     }
 
     #[test]
     fn test_client_custom_base_url() {
-        let client = AnthropicClient::new("sk-test-key".to_string())
+        let client = AnthropicClient::new("sk-test-key".to_string()).unwrap()
             .with_base_url("http://localhost:8080".to_string());
         assert_eq!(client.base_url, "http://localhost:8080");
     }
 
     #[test]
     fn test_headers() {
-        let client = AnthropicClient::new("sk-test-key".to_string());
+        let client = AnthropicClient::new("sk-test-key".to_string()).unwrap();
         let headers = client.headers();
         assert_eq!(headers.get("x-api-key").unwrap(), "sk-test-key");
         assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");

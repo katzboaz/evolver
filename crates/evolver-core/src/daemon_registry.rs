@@ -156,7 +156,10 @@ pub fn next_available_port(base: u16) -> u16 {
     let used: std::collections::HashSet<u16> = entries.iter().map(|e| e.port).collect();
     for port in base..base + 58 {
         if !used.contains(&port) {
-            return port;
+            // Also verify the port is actually free by attempting a bind
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
         }
     }
     base + 58 // fallback
