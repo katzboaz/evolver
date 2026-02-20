@@ -87,6 +87,7 @@ impl IdeaStatus {
                 | (IdeaStatus::Evaluating, IdeaStatus::MergePending)
                 | (IdeaStatus::MergePending, IdeaStatus::Merged)
                 | (IdeaStatus::MergePending, IdeaStatus::Failed)
+                | (IdeaStatus::Merged, IdeaStatus::MergePending) // rollback on merge failure
                 | (IdeaStatus::Failed, IdeaStatus::Queued)
         )
     }

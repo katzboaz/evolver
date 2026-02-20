@@ -471,9 +471,13 @@ async fn handle_approve_merge(
 
     // Attempt the git merge
     if let Err(e) = state.git.merge_branch(&branch_name).await {
-        // Merge failed — revert status back to MergePending
+        // Merge failed — revert status back to MergePending using CAS.
         if let Ok(db) = state.db.lock() {
-            let _ = db.update_idea_status(&idea_id, evolver_core::types::IdeaStatus::MergePending);
+            let _ = db.compare_and_swap_idea_status(
+                &idea_id,
+                evolver_core::types::IdeaStatus::Merged,
+                evolver_core::types::IdeaStatus::MergePending,
+            );
         }
         return (StatusCode::CONFLICT, Json(CommandResponse {
             ok: false,

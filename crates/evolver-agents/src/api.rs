@@ -369,6 +369,15 @@ fn parse_sse_stream(
                     continue;
                 }
 
+                // Cap buffer size to prevent OOM on malformed streams.
+                const MAX_SSE_BUFFER: usize = 10 * 1024 * 1024; // 10 MB
+                if buf.len() > MAX_SSE_BUFFER {
+                    return Some((
+                        Err(ApiError::Stream("SSE buffer overflow: no event separator found within 10 MB".into())),
+                        (stream, buf),
+                    ));
+                }
+
                 // Need more data from the stream
                 match futures::StreamExt::next(&mut stream).await {
                     Some(Ok(bytes)) => {

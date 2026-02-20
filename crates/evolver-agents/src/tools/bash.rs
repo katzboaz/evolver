@@ -34,6 +34,30 @@ fn truncate_output(bytes: &[u8]) -> String {
     }
 }
 
+/// Read from an async reader up to `max_bytes + 1`, stopping early once the
+/// limit is exceeded.  This prevents unbounded memory growth from runaway
+/// commands (C2 fix).
+async fn read_bounded(
+    pipe: &mut (impl tokio::io::AsyncRead + Unpin),
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(max_bytes.min(65536));
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = tokio::io::AsyncReadExt::read(pipe, &mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = (max_bytes + 1).saturating_sub(buf.len());
+        let take = n.min(remaining);
+        buf.extend_from_slice(&tmp[..take]);
+        if buf.len() > max_bytes {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 #[async_trait::async_trait]
 impl Tool for BashTool {
     fn name(&self) -> &str {
@@ -66,13 +90,13 @@ impl Tool for BashTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'command' field".into()))?;
 
-        // Issue 3: Cap agent-controlled timeout to the configured max.
+        // Cap agent-controlled timeout to the configured max.
         let timeout = input["timeout"]
             .as_u64()
             .map(|secs| Duration::from_secs(secs.min(self.timeout.as_secs())))
             .unwrap_or(self.timeout);
 
-        // Issue 1: Clear all env vars and allow only safe, non-secret variables.
+        // Clear all env vars and allow only safe, non-secret variables.
         let safe_vars: &[&str] = &[
             "HOME", "PATH", "USER", "LANG", "TERM", "CARGO_HOME", "RUSTUP_HOME",
         ];
@@ -84,6 +108,15 @@ impl Tool for BashTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
+        // C1: Create a new process group so we can kill the entire tree on timeout.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
         for var in safe_vars {
             if let Ok(val) = std::env::var(var) {
                 cmd.env(var, val);
@@ -91,21 +124,22 @@ impl Tool for BashTool {
         }
 
         let mut child = cmd.spawn()?;
+        let child_pid = child.id();
 
-        // Use a helper future that we can cancel without losing the child handle.
-        // We read stdout/stderr via `take()` so that on timeout we still own `child`
-        // and can kill it.
+        // Take stdout/stderr pipes so we can read them with bounded buffers
+        // while keeping `child` available for kill on timeout.
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
 
+        // C2: Use bounded reads to prevent OOM from runaway output.
         let collect_future = async {
             let mut stdout_buf = Vec::new();
             let mut stderr_buf = Vec::new();
             if let Some(ref mut pipe) = stdout_pipe {
-                tokio::io::AsyncReadExt::read_to_end(pipe, &mut stdout_buf).await?;
+                stdout_buf = read_bounded(pipe, MAX_OUTPUT_BYTES).await?;
             }
             if let Some(ref mut pipe) = stderr_pipe {
-                tokio::io::AsyncReadExt::read_to_end(pipe, &mut stderr_buf).await?;
+                stderr_buf = read_bounded(pipe, MAX_OUTPUT_BYTES).await?;
             }
             let status = child.wait().await?;
             Ok::<_, std::io::Error>(std::process::Output { status, stdout: stdout_buf, stderr: stderr_buf })
@@ -114,13 +148,16 @@ impl Tool for BashTool {
         let output = match tokio::time::timeout(timeout, collect_future).await {
             Ok(result) => result.map_err(ToolError::Io)?,
             Err(_) => {
-                // Kill the child process to avoid leaving orphans.
+                // C1: Kill the entire process group to avoid orphaned subprocesses.
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+                }
                 let _ = child.kill().await;
                 return Err(ToolError::Timeout(timeout.as_secs()));
             }
         };
 
-        // Issue 7: Truncate stdout/stderr beyond MAX_OUTPUT_BYTES.
         let stdout = truncate_output(&output.stdout);
         let stderr = truncate_output(&output.stderr);
 
